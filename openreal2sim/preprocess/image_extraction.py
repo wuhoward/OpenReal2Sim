@@ -45,7 +45,18 @@ def run_image(key_name: str, cfgs: dict):
     If frame_00000.jpg already exists (e.g. from video), overwrite it with the same resolution. 
     Always store at highest JPEG quality.
     """
-    input_path = Path("data") / f"{key_name}.png" if (Path("data") / f"{key_name}.png").is_file() else Path("data") / f"{key_name}.jpg"
+    png_path = Path("data") / f"{key_name}.png"
+    jpg_path = Path("data") / f"{key_name}.jpg"
+    jpeg_path = Path("data") / f"{key_name}.jpeg"
+
+    if png_path.is_file():
+        input_path = png_path
+    elif jpg_path.is_file():
+        input_path = jpg_path
+    elif jpeg_path.is_file():
+        input_path = jpeg_path
+    else:
+        raise FileNotFoundError(f"No valid image (png/jpg/jpeg) found for {key_name}")
     output_dir = Path("outputs") / key_name / "images"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "frame_00000.jpg"
@@ -234,6 +245,9 @@ def run_r3d(key_name: str, cfgs: dict):
 def run_ffmpeg(key_name: str, cfgs: dict):
     """Run ffmpeg to extract frames from one video, scaling to reference image size."""
     input_path = Path("data") / f"{key_name}.mp4"
+    if not input_path.is_file():
+        input_path = Path("data") / f"{key_name}.webm"
+    
     output_dir = Path("outputs") / key_name / "images"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -297,9 +311,9 @@ def run_collect_info(key_name: str):
    
 
     saved_dict = {}
-    if scene_path.exists():
+    '''if scene_path.exists():
         with open(scene_path, "rb") as f:
-            saved_dict = pickle.load(f)
+            saved_dict = pickle.load(f)'''
     
     # Update with image information
     saved_dict.update({
@@ -321,12 +335,13 @@ def mode_check(key_name: str) -> Path:
     """
     png_path = Path("data") / f"{key_name}.png"
     jpg_path = Path("data") / f"{key_name}.jpg"
-    video_path = Path("data") / f"{key_name}.mp4"
+    jpeg_path = Path("data") / f"{key_name}.jpeg"
+    video_paths = [Path("data") / f"{key_name}.mp4", Path("data") / f"{key_name}.webm"]
     r3d_path = Path("data") / f"{key_name}.r3d"
     mode = []
-    if png_path.is_file() or jpg_path.is_file():
+    if png_path.is_file() or jpg_path.is_file() or jpeg_path.is_file():
         mode.append("image")
-    if video_path.is_file():
+    if any(vp.is_file() for vp in video_paths):
         mode.append("video")
     if r3d_path.is_file():
         mode.append("r3d")
@@ -343,6 +358,16 @@ def main(config_file: str = "config/config.yaml", key_name: str = None):
 
     for key_name in keys:
         key_config = compose_configs(key_name, config)
+
+        # ── Clean output directories before writing new data ──
+        out_base = Path("outputs") / key_name
+        for subdir in ["images", "depth", "scene"]:
+            d = out_base / subdir
+            if d.exists():
+                shutil.rmtree(d)
+                print(f"[Info] Cleaned {d}")
+            #d.mkdir(parents=True, exist_ok=True)
+
         key_modes = mode_check(key_name)
         if "video" in key_modes:
             run_ffmpeg(key_name, key_config)

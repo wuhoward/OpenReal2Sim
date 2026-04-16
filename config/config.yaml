@@ -1,12 +1,10 @@
 keys:
-  - demo_image
-  - demo_video
-  - demo_genvideo
+  - robotic_0413_6
 
 # global settings, can be overridden by local settings
 global:
   preprocess: # stage
-    fps: 25
+    fps: 1
     quality: 1
     resize: 1
     gpu: "0" 
@@ -14,40 +12,28 @@ global:
   
   reconstruction:
     gpu: "0" 
+    bg_completion_mode: "moge"
+    collision_optimization_mode: "plane"
+    frame_to_reconstruct: 0
+    bg_voxel_size: 0.005
+    bg_poisson_depth: 10
 
   simulation:
     physics: "default"
 
 # local settings for each key
 local:
-  # key name
-  demo_video:
-    preprocess: # stage
-      resize: 0.5
-
-  demo_genvideo:
-    preprocess: # stage
-      resize: 1.0
-      # override with GT camera info
-      fx: 611.23
-      fy: 610.758
-      cx: 429.539
-      cy: 241.204
-      depth_scale: 0.0010000000474974513
-      depth_max: 1.6 # this is to clip the real depth for removing outliers
+  office_1fps:
+    preprocess:
+      resize: 0.25
+  library_1fps:
+    preprocess:
+      resize: 0.25
+  bag_shelf_1fps:
+    preprocess:
+      resize: 0.25
+  plants_1fps:
+    preprocess:
+      resize: 0.25
     
-    reconstruction:
-      fast_scene_construction: False
-      fdpose_est_refine_iter: 5
-      fdpose_track_refine_iter: 4
-
-    simulation:
-      extrinsics: # GT camera to robot base transformation by hand-eye calibration
-        - [ -0.0026171,  -0.9995901,   0.02850952,  0.44341227]
-        - [ -0.9998069,   0.0031708,   0.01939349,  0.03251874]
-        - [ -0.01947593, -0.02845325, -0.99940537,  0.5708384]
-        - [ 0.,          0.,          0.,          1.,       ]
-      
-      goal_offset: 0.15
-      # grasp_idx: 3
-      traj_key: "fdpose_trajs" # "fdpose_trajs"
+    

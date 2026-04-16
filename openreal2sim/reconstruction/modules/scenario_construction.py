@@ -243,20 +243,58 @@ def register_object_mesh(
         key: str,
         scene_dict: dict,
         obj_info: dict,
+        key_cfg: dict,
         fast_alignment: bool = True,
     ):
     base_dir = Path.cwd()
     object_dir = base_dir / f"outputs/{key}/reconstruction/objects"
 
-    # extract object points and colors using the mask
-    obj_mask = obj_info['mask']
-    color_map = scene_dict["recon"]["fg_pts"][..., 3:6]  # use RGB from fg_pts
-    color_map = color_map.reshape(-1, 3)  # [H*W, 3]
-    xyz_map = scene_dict["recon"]["fg_pts"][..., 0:3]  # use XYZ from fg_pts
-    xyz_map = xyz_map.reshape(-1, 3)
-    obj_mask = obj_mask.reshape(-1)
-    object_points = xyz_map[obj_mask]
-    object_colors = color_map[obj_mask]
+    # extract object points and colors using multi-frame masks
+    K = scene_dict["intrinsics"].astype(np.float32)
+    extrinsics = scene_dict["extrinsics"]
+    T_ref = extrinsics[key_cfg["frame_to_reconstruct"]]
+    
+    obj_pts_all = []
+    obj_colors_all = []
+    oid_target = obj_info["oid"]
+    mask_dict = scene_dict.get("mask", {})
+    
+    for fidx_str, frame_objs in mask_dict.items():
+        fidx = int(fidx_str)
+        if oid_target in frame_objs:
+            f_mask = frame_objs[oid_target]["mask"].astype(bool)
+            depth_i = scene_dict["depths"][fidx]
+            img_i = scene_dict["images"][fidx]
+            
+            H, W = depth_i.shape
+            fx, fy, cx, cy = K[0,0], K[1,1], K[0,2], K[1,2]
+            ii, jj = np.meshgrid(np.arange(W), np.arange(H), indexing="xy")
+            z = depth_i.reshape(-1)
+            x = (ii.reshape(-1) - cx) * z / fx
+            y = (jj.reshape(-1) - cy) * z / fy
+            pts_cam_i = np.stack([x, y, z], 1)
+            
+            colors_i = img_i.reshape(-1, 3) / 255.0
+            
+            f_mask_flat = f_mask.ravel()
+            pts_obj_cam = pts_cam_i[f_mask_flat]
+            colors_obj = colors_i[f_mask_flat]
+            
+            T_cam_i = extrinsics[fidx]
+            T_ref_from_i = np.linalg.inv(T_ref) @ T_cam_i
+            R = T_ref_from_i[:3, :3].astype(np.float32)
+            t = T_ref_from_i[:3, 3].astype(np.float32)
+            
+            pts_in_ref = (pts_obj_cam @ R.T) + t
+            obj_pts_all.append(pts_in_ref)
+            obj_colors_all.append(colors_obj)
+
+    if len(obj_pts_all) > 0:
+        object_points = np.concatenate(obj_pts_all, axis=0)
+        object_colors = np.concatenate(obj_colors_all, axis=0)
+    else:
+        object_points = np.zeros((0, 3), dtype=np.float32)
+        object_colors = np.zeros((0, 3), dtype=np.float32)
     valid_idx = np.all(np.isfinite(object_points), axis=1)
     object_points = object_points[valid_idx]
     object_colors = object_colors[valid_idx]
@@ -441,6 +479,7 @@ def scenario_construction(keys, key_scene_dicts, key_cfgs):
                 key            = key,
                 scene_dict      = scene_dict,
                 obj_info       = obj,
+                key_cfg        = cfg,
                 fast_alignment = cfg["fast_scene_construction"],
             )
             fg_meshes.append(fg_mesh)

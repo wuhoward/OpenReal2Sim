@@ -96,6 +96,10 @@ RUN cd /app/third_party/graspness_unofficial/knn && python -m pip install --no-c
 COPY third_party/MinkowskiEngine /app/third_party/MinkowskiEngine
 RUN cd /app/third_party/MinkowskiEngine && python setup.py install --blas=openblas --force_cuda
 
+RUN cd /
+COPY third_party/map-anything /app/third_party/map-anything
+RUN cd /app/third_party/map-anything && pip install -e .
+
 # -------------------------------------------------------------------------
 # Runtime env
 # -------------------------------------------------------------------------

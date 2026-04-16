@@ -7,6 +7,9 @@ default_config = {
     "bg_mesh_simplify_step": 1,  # 1 means no background mesh simplification
     "bg_mesh_target_faces": 0,  # 0 means no background mesh simplification
     "bg_mesh_thickness": 0.1,  # in meters, added thickness of the background mesh
+    "bg_voxel_size": 0.005,  # voxel size for multi-frame point cloud downsampling
+    "bg_poisson_depth": 10,  # Poisson reconstruction octree depth
+    "bg_mesh_method": "poisson",  # "grid", "poisson", or "delaunay"
     "fast_scene_construction": False,  # whether to use fast (but inaccurate) point cloud registration
     "fdpose_tracking_mode": "normal",  # foundation pose tracking mode: "normal" or "perframe"
     "fdpose_est_refine_iter": 5,  # foundation pose: number of iterations for pose estimation refinement
@@ -14,6 +17,7 @@ default_config = {
     "collision_optimization_mode": "plane",  # collision checking mode: "sdf" or "plane"
     "collision_clearance": 0.002,  # in meters, minimum clearance distance for collision optimization
     "collision_sdf_resolution": 192,  # resolution for SDF grid if using "sdf" mode
+    "frame_to_reconstruct": 0,
 }
 
 def compose_configs(key_name: str, config: dict) -> dict:

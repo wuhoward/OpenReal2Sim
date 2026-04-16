@@ -24,8 +24,9 @@ material:
   shininess: "0.001"
 
 defaults:
-  z_offset: 0.005
-  inertia_scale: 0.002
+  z_offset: 0.2
+  #z_offset: 0.0
+  inertia_scale: 0.3
 
 contact_pair:
   condim: 4

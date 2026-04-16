@@ -382,6 +382,8 @@ def run_conversion_for_key(key: str):
     global args
 
     scene_json = out_dir / key / "simulation" / "scene.json"
+    if not scene_json.exists():
+        return
     assert scene_json.exists(), f"[{key}] scene.json not found: {scene_json}"
     scene_dict = json.load(open(scene_json, "r"))
 

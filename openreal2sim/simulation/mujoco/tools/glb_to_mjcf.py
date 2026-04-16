@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+import numpy as np
 from pathlib import Path
 from typing import Iterable, List, Optional
 from loguru import logger
@@ -30,7 +31,6 @@ def _collect_meshes(scene: trimesh.Scene) -> list[trimesh.Trimesh]:
 
         mesh = geometry.copy()
         mesh.apply_transform(transform)
-
         _ = mesh.vertex_normals
         mesh.update_faces(mesh.unique_faces())
         mesh.update_faces(mesh.nondegenerate_faces())
@@ -134,7 +134,7 @@ def convert_glb(
         "asset": glb_path.stem,
         "asset_type": asset_type,
         "visual_obj": obj_path.name,
-        "visual_mtl": mtl_path.name,
+        "visual_mtl": mtl_path.name if mtl_path is not None else None,
         **source_stats,
         **collision_stats,
         "xml": xml_path.name,

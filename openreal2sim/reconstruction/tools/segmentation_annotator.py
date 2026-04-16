@@ -26,6 +26,7 @@ Note:
 from __future__ import annotations
 import re, cv2, sys, torch, pickle, gradio as gr, numpy as np
 from pathlib import Path
+import shutil
 from typing import Dict, Any
 import supervision as sv
 
@@ -105,10 +106,17 @@ def draw_objects(img: np.ndarray, objs: Dict[int, Dict]) -> np.ndarray:
 # ────────── mask_dict I/O ──────────
 def save_mask_dict(out_dir: Path, mdict: Dict[int,Dict]):
     scene_path = out_dir / "scene/scene.pkl"
-    with open(scene_path, "rb") as f:
-        scene_dict = pickle.load(f)
+    scene_npz_path = out_dir / "scene/scene.npz"
+    if scene_path.is_file():
+        with open(scene_path, "rb") as f:
+            scene_dict = pickle.load(f)
+    elif scene_npz_path.is_file():
+        scene_dict = dict(np.load(scene_npz_path, allow_pickle=True))
+    else:
+        scene_dict = {}
+        
     scene_dict["mask"] = mdict
-    with open(out_dir / "scene/scene.pkl", "wb") as f:
+    with open(scene_path, "wb") as f:
         pickle.dump(scene_dict, f)
     
     vis_dir=OUT_ROOT/S["key"]/ "annotated_images"; vis_dir.mkdir(parents=True,exist_ok=True)
@@ -181,14 +189,25 @@ def render(idx:int):
 
 def prepare_data(key:str):
     scene_path = ROOT / Path(f"outputs/{key}/scene/scene.pkl")
-    if not scene_path.is_file():
-        return None, False, f"⚠️ scene.pkl not found in outputs/{key}/scene/"
-    with open(scene_path, "rb") as f:
-        scene_data = pickle.load(f)
+    scene_npz_path = ROOT / Path(f"outputs/{key}/scene/scene.npz")
+    if scene_path.is_file():
+        with open(scene_path, "rb") as f:
+            scene_data = pickle.load(f)
+        src_msg = "scene.pkl"
+    elif scene_npz_path.is_file():
+        scene_data = dict(np.load(scene_npz_path, allow_pickle=True))
+        src_msg = "scene.npz"
+    else:
+        return None, False, f"⚠️ scene.pkl or scene.npz not found in outputs/{key}/scene/"
     images = scene_data["images"]
+    resized = ROOT / Path(f"outputs/{key}/resized_images")
+    if resized.exists():
+        shutil.rmtree(resized)
+        print(f"[Info] Cleaned {resized}")
+    resized.mkdir(parents=True, exist_ok=True)
     for i in range(len(images)):
-        cv2.imwrite(str(OUT_ROOT/key/"resized_images"/f"{i:06d}.jpg"), cv2.cvtColor(images[i], cv2.COLOR_RGB2BGR))
-    return scene_data, True, f"✅ Prepared {len(images)} resized images from scene.pkl"
+        cv2.imwrite(str(resized/f"{i:06d}.jpg"), cv2.cvtColor(images[i], cv2.COLOR_RGB2BGR))
+    return scene_data, True, f"✅ Prepared {len(images)} resized images from {src_msg}"
 
 # ────────── Callbacks ──────────
 def cb_load_key(k:str):
@@ -269,7 +288,14 @@ def cb_prop():
     state=video_pred.init_state(video_path=str(S["resized_dir"]))
     for oid,m in seeds: video_pred.add_new_mask(state,cur_idx,oid,m)
     T=len(S["frames"]); allm={fi:{} for fi in range(T)}
-    for fi,ids,log in video_pred.propagate_in_video(state):
+    for fi,ids,log in video_pred.propagate_in_video(state,start_frame_idx=cur_idx,reverse=True):
+        for ii,oid in enumerate(ids): allm[fi][oid]=(log[ii]>0).cpu().numpy()
+    for fi,objs in allm.items():
+        for oid,m in objs.items():
+            bbox=sv.mask_to_xyxy(np.squeeze(m)[None])[0]
+            name=S["mask_dict"][cur_idx][oid]["name"]
+            add_mask_unique(fi,name,bbox,np.squeeze(m),iou_thr=.99,oid=oid)
+    for fi,ids,log in video_pred.propagate_in_video(state,start_frame_idx=cur_idx,reverse=False):
         for ii,oid in enumerate(ids): allm[fi][oid]=(log[ii]>0).cpu().numpy()
     for fi,objs in allm.items():
         for oid,m in objs.items():

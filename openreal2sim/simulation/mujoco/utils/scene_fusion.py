@@ -36,11 +36,10 @@ class SceneFusion:
         self,
         *,
         asset_root: Path,
-        masses: Dict[str, float],
+        object_physics: Dict[str, dict],
         z_offset: float,
         inertia_scale: float,
         freejoint_damping: float,
-        robot_asset_prefix: str,
         collision_defaults: CollisionDefaults,
         contact_params: ContactParameters,
         groundplane_height: float,
@@ -51,13 +50,14 @@ class SceneFusion:
         solver_noslip_iterations: int,
         material_specular: str,
         material_shininess: str,
+        include_robot: bool = False,
+        robot_asset_prefix: str | None = None,
     ) -> None:
         self.asset_root = Path(asset_root)
-        self.masses = masses
+        self.object_physics = object_physics
         self.z_offset = z_offset
         self.inertia_scale = inertia_scale
         self.freejoint_damping = freejoint_damping
-        self.robot_asset_prefix = robot_asset_prefix
         self.collision_defaults = collision_defaults
         self.contact_params = contact_params
         self.groundplane_height = groundplane_height
@@ -68,55 +68,87 @@ class SceneFusion:
         self.solver_noslip_iterations = solver_noslip_iterations
         self.material_specular = material_specular
         self.material_shininess = material_shininess
+        self.include_robot = include_robot
+        self.robot_asset_prefix = robot_asset_prefix
 
     def fuse(
         self,
-        robot_scene_path: Path,
-        robot_panda_path: Path,
+        env_scene_path: Path,
         scene_config: dict,
         object_metadata: Dict[str, dict],
+        robot_panda_path: Path | None = None,
     ) -> ET.ElementTree:
-        """Fuse robot template MJCFs with reconstructed objects."""
+        """Fuse environment template MJCF with reconstructed assets.
 
-        scene_tree = ET.parse(robot_scene_path)
-        panda_tree = ET.parse(robot_panda_path)
+        When include_robot is True, the robot panda.xml is merged in.
+        Otherwise only the environment scene (lights, ground, skybox) is used.
+        """
 
+        scene_tree = ET.parse(env_scene_path)
         scene_root = scene_tree.getroot()
-        root = panda_tree.getroot()
 
-        self._rewrite_robot_mesh_paths(
-            root,
-            robot_asset_root=robot_panda_path.parent,
-            robot_asset_prefix=self.robot_asset_prefix,
-        )
+        if self.include_robot and robot_panda_path is not None:
+            # Use robot XML as base, merge scene into it
+            panda_tree = ET.parse(robot_panda_path)
+            root = panda_tree.getroot()
+            result_tree = panda_tree
+
+            self._rewrite_robot_mesh_paths(
+                root,
+                robot_asset_root=robot_panda_path.parent,
+                robot_asset_prefix=self.robot_asset_prefix,
+            )
+            self._merge_sections(root, scene_root)
+
+            asset_elem = root.find("asset")
+            if asset_elem is None:
+                asset_elem = ET.SubElement(root, "asset")
+            self._merge_scene_assets(asset_elem, scene_root.find("asset"))
+
+            worldbody = root.find("worldbody")
+            if worldbody is None:
+                worldbody = ET.SubElement(root, "worldbody")
+            self._merge_scene_worldbody(worldbody, scene_root.find("worldbody"))
+        else:
+            # No robot — use scene XML directly as the base
+            root = scene_root
+            result_tree = scene_tree
+
+            # Remove any <include> tags (e.g. panda.xml reference)
+            for inc in root.findall("include"):
+                root.remove(inc)
+
+            compiler = root.find("compiler")
+            if compiler is None:
+                compiler = ET.Element("compiler")
+                root.insert(0, compiler)
+            compiler.set("meshdir", ".")
+            compiler.set("texturedir", ".")
+
+            asset_elem = root.find("asset")
+            if asset_elem is None:
+                asset_elem = ET.SubElement(root, "asset")
+
+            worldbody = root.find("worldbody")
+            if worldbody is None:
+                worldbody = ET.SubElement(root, "worldbody")
+
         self._configure_root(root)
-        self._merge_sections(root, scene_root)
-
-        asset_elem = root.find("asset")
-        if asset_elem is None:
-            asset_elem = ET.SubElement(root, "asset")
-        self._merge_scene_assets(asset_elem, scene_root.find("asset"))
-
-        worldbody = root.find("worldbody")
-        if worldbody is None:
-            worldbody = ET.SubElement(root, "worldbody")
-        self._merge_scene_worldbody(worldbody, scene_root.find("worldbody"))
 
         self._append_background_assets(asset_elem, object_metadata)
         self._append_object_assets(asset_elem, scene_config, object_metadata)
         self._insert_background_geometries(worldbody, object_metadata)
         self._insert_object_bodies(worldbody, scene_config, object_metadata)
-        self._apply_robot_pose(root, scene_config)
         self._update_groundplane_height(worldbody)
         self._clear_keyframes(root)
-        self._ensure_contact_pairs(root, scene_config, object_metadata)
+        #self._ensure_contact_pairs(root, scene_config, object_metadata)
 
-        ET.indent(panda_tree, space="  ")
-        return panda_tree
+        if self.include_robot:
+            self._apply_robot_pose(root, scene_config)
 
-    # ------------------------------------------------------------------
-    # XML helpers
-    # ------------------------------------------------------------------
+        ET.indent(result_tree, space="  ")
+        return result_tree
+
     def _rewrite_robot_mesh_paths(
         self,
         root: ET.Element,
@@ -174,6 +206,13 @@ class SceneFusion:
             size_elem = ET.SubElement(root, "size")
         size_elem.set("memory", self.memory)
 
+        # Pull default camera back so the full scene is visible
+        statistic_elem = root.find("statistic")
+        if statistic_elem is None:
+            statistic_elem = ET.SubElement(root, "statistic")
+        statistic_elem.set("center", "0 0 0")
+        statistic_elem.set("extent", "3")
+
         default_elem = root.find("default")
         if default_elem is None:
             compiler = root.find("compiler")
@@ -191,6 +230,7 @@ class SceneFusion:
                 "type": "mesh",
                 "contype": "0",
                 "conaffinity": "0",
+                "xyaxes": "1 0 0 0 1 0",
             },
         )
 
@@ -203,6 +243,7 @@ class SceneFusion:
                 "margin": self.collision_defaults.margin,
                 "solref": self.collision_defaults.solref,
                 "solimp": self.collision_defaults.solimp,
+                "xyaxes": "1 0 0 0 1 0",
             },
         )
 
@@ -240,25 +281,31 @@ class SceneFusion:
         bg_name = f"background_registered"
         texture_name = f"{bg_name}_material_0"
 
-        ET.SubElement(
-            asset_elem,
-            "texture",
-            {
-                "type": "2d",
-                "name": texture_name,
-                "file": self._asset_path(bg_name, f"material_0.png"),
-            },
-        )
-        ET.SubElement(
-            asset_elem,
-            "material",
-            {
-                "name": texture_name,
-                "texture": texture_name,
-                "specular": "0.4",
-                "shininess": "0.001",
-            },
-        )
+        # Only add texture/material if the texture file exists
+        texture_file = self.asset_root / bg_name / "material_0.png"
+        has_texture = texture_file.exists()
+        if has_texture:
+            ET.SubElement(
+                asset_elem,
+                "texture",
+                {
+                    "type": "2d",
+                    "name": texture_name,
+                    "file": self._asset_path(bg_name, f"material_0.png"),
+                },
+            )
+            ET.SubElement(
+                asset_elem,
+                "material",
+                {
+                    "name": texture_name,
+                    "texture": texture_name,
+                    "specular": "0.4",
+                    "shininess": "0.001",
+                },
+            )
+        else:
+            logger.warning(f"No texture file found for background at {texture_file}, skipping material")
         ET.SubElement(
             asset_elem,
             "mesh",
@@ -340,15 +387,16 @@ class SceneFusion:
         material_name = f"{bg_name}_material_0"
         geoms: list[ET.Element] = []
 
-        visual_geom = ET.Element(
-            "geom",
-            {
-                "name": f"{bg_name}_visual",
-                "class": "obj_visual",
-                "mesh": bg_name,
-                "material": material_name,
-            },
-        )
+        # Only reference material if the texture file exists
+        texture_file = self.asset_root / bg_name / "material_0.png"
+        visual_attrs = {
+            "name": f"{bg_name}_visual",
+            "class": "obj_visual",
+            "mesh": bg_name,
+        }
+        if texture_file.exists():
+            visual_attrs["material"] = material_name
+        visual_geom = ET.Element("geom", visual_attrs)
         geoms.append(visual_geom)
 
         for idx in range(bg_meta["collision_parts"]):
@@ -363,10 +411,33 @@ class SceneFusion:
                 )
             )
 
+        # Compute bounding box from background OBJ to position above ground.
+        # With xyaxes="1 0 0 0 -1 0", mesh z is negated in world frame,
+        # so the lowest world-z point is -max_z. Raise body by max_z.
+        bg_obj_path = self.asset_root / bg_name / f"{bg_name}.obj"
+        body_z = 0.0
+        try:
+            z_vals = []
+            with open(bg_obj_path, "r") as f:
+                for line in f:
+                    if line.startswith("v "):
+                        parts = line.split()
+                        z_vals.append(float(parts[3]))  # z is the 4th token
+            if z_vals:
+                body_z = max(z_vals) + self.z_offset
+                logger.info(f"Background mesh z range: [{min(z_vals):.4f}, {max(z_vals):.4f}], body_z={body_z:.4f}")
+        except Exception as e:
+            logger.warning(f"Could not read background mesh bounds: {e}")
+        body_z = 0.0
+
+        # Wrap background geoms in a body (static, no joint)
+        bg_body = ET.Element("body", {"name": bg_name, "pos": f"0 0 {body_z}"})
+        for geom in geoms:
+            bg_body.append(geom)
+
         bodies = list(worldbody)
         insertion_index = next((i for i, elem in enumerate(bodies) if elem.tag == "body"), len(bodies))
-        for geom in geoms:
-            worldbody.insert(insertion_index, geom)
+        worldbody.insert(insertion_index, bg_body)
 
     def _insert_object_bodies(
         self,
@@ -379,13 +450,27 @@ class SceneFusion:
             obj_cfg = objects[oid]
             obj_name = obj_cfg["name"]
             meta = metadata[oid]
-            mass = self.masses[obj_name]
+            
+            physics = self.object_physics.get(obj_name, {})
+            mass = physics.get("mass", 2.0)
             inertia = mass * self.inertia_scale
-            diag_inertia = f"{inertia:.6f} {inertia:.6f} {inertia:.6f}"
+            
+            diaginertia = physics.get("diaginertia")
+            if diaginertia is not None:
+                diag_inertia_str = f"{diaginertia[0]:.6f} {diaginertia[1]:.6f} {diaginertia[2]:.6f}"
+            else:
+                diag_inertia_str = f"{inertia:.6f} {inertia:.6f} {inertia:.6f}"
 
             body_name = f"{oid}_{obj_name}_optimized"
             material_name = f"{obj_name}_material_0"
             obj_center = obj_cfg["object_center"]
+
+            # Allow per-object body pos override from physical properties JSON
+            pos_override = physics.get("pos")
+            if pos_override is not None:
+                body_pos = f"{pos_override[0]} {pos_override[1]} {pos_override[2]}"
+            else:
+                body_pos = f"{obj_center[0]} {obj_center[1]} {obj_center[2]}"
 
             body_elem = ET.SubElement(
                 worldbody,
@@ -407,9 +492,9 @@ class SceneFusion:
                 body_elem,
                 "inertial",
                 {
-                    "pos": f"{obj_center[0]} {obj_center[1]} {obj_center[2]}",
-                    "mass": f"{mass}",
-                    "diaginertia": diag_inertia,
+                    "pos": body_pos,
+                    "mass": str(mass),
+                    "diaginertia": diag_inertia_str,
                 },
             )
             ET.SubElement(
@@ -434,11 +519,15 @@ class SceneFusion:
                 )
 
     def _apply_robot_pose(self, root: ET.Element, scene_config: dict) -> None:
-        robot_pose = scene_config["robot_cfg"]["robot_pose"]
+        robot_cfg = scene_config.get("robot_cfg", {})
+        robot_pose = robot_cfg.get("robot_pose")
+        if robot_pose is None:
+            logger.warning("No robot_pose in scene_config, skipping robot pose")
+            return
         worldbody = root.find("worldbody")
         if worldbody is None:
             return
-        link0 = worldbody.find(f"body[@name='link0']")
+        link0 = worldbody.find("body[@name='link0']")
         if link0 is None:
             logger.warning("Could not locate robot base body 'link0'")
             return

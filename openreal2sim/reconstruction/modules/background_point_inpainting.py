@@ -20,6 +20,7 @@ import pickle
 import cv2
 import numpy as np
 import open3d as o3d
+from sklearn.linear_model import RANSACRegressor
 import torch
 import tqdm
 import yaml
@@ -43,61 +44,6 @@ def dilate_mask(binary_mask: np.ndarray, pixels: int = 4, shape: str = "ellipse"
     out = cv2.dilate(binary_mask.astype(np.uint8), k, iterations=1)
     return out.astype(bool)
 
-# ─────────────────────────── Depth prediction  ──────────────────────────
-def run_moge_depth(img_rgb: np.ndarray, device: torch.device) -> np.ndarray:
-    """MoGe-2 inference (unchanged). Returns float32 depth (H,W)."""
-    model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to(device).eval()
-    with torch.no_grad():
-        inp = torch.tensor(img_rgb/255.0, dtype=torch.float32,
-                           device=device).permute(2,0,1).unsqueeze(0)
-        depth = model.infer(inp[0])["depth"].detach().cpu().numpy()
-    return depth
-
-# ─────────────────────────── Depth alignment  ──────────────────────────
-def huber_weights(residuals: np.ndarray, delta: float) -> np.ndarray:
-    """Huber weights: w = 1 if |r| <= d else d/|r|."""
-    abs_r = np.abs(residuals)
-    w = np.ones_like(residuals, dtype=np.float64)
-    mask = abs_r > delta
-    w[mask] = (delta / (abs_r[mask] + 1e-12))
-    return w
-
-def robust_scale_shift_align(
-    pred_depth: np.ndarray,
-    ref_depth: np.ndarray,
-    mask: np.ndarray,
-    iters: int = 5,
-    huber_delta: float = 0.02
-) -> Tuple[float, float]:
-    """
-    Solve for a,b in:  a * pred_depth + b ≈ ref_depth, on the masked region.
-    Uses Iteratively Reweighted Least Squares with Huber weights.
-    """
-    assert pred_depth.shape == ref_depth.shape == mask.shape
-    valid = (mask > 0) & np.isfinite(pred_depth) & np.isfinite(ref_depth) & (pred_depth > 0) & (ref_depth > 0)
-    if valid.sum() < 100:
-        ratio = np.median(ref_depth[valid]) / (np.median(pred_depth[valid]) + 1e-12)
-        return float(ratio), 0.0
-
-    x = pred_depth[valid].astype(np.float64)
-    y = ref_depth[valid].astype(np.float64)
-
-    A = np.stack([x, np.ones_like(x)], axis=1)
-    w = np.ones_like(x, dtype=np.float64)
-
-    for _ in range(iters):
-        Aw = A * np.sqrt(w[:, None])
-        yw = y * np.sqrt(w)
-        params, *_ = np.linalg.lstsq(Aw, yw, rcond=None)
-        a, b = params[0], params[1]
-        r = (A @ params) - y
-        med = np.median(r)
-        mad = np.median(np.abs(r - med)) + 1e-12
-        sigma = 1.4826 * mad
-        delta = huber_delta if sigma < 1e-12 else huber_delta * sigma / max(sigma, 1e-12)
-        w = huber_weights(r - med, delta)
-
-    return float(a), float(b)
 
 def depth_to_points(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
     H, W = depth.shape
@@ -166,44 +112,168 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         ground_mask = dilate_mask(ground_mask, pixels=key_cfg["ground_dilate_pixels"], shape="ellipse")
         fg_img = scene_dict["recon"]["foreground"]  # H x W x 3, uint8
         bg_img = scene_dict["recon"]["background"]  # H x W x 3, uint8
-        depth0 = scene_dict["depths"][0]  # H x W, float32
         K      = scene_dict["intrinsics"].astype(np.float32)  # 3 x 3, float32
+
+        ref_frame = key_cfg["frame_to_reconstruct"]
+        depth0 = scene_dict["depths"][ref_frame]  # H x W, float32
         H, W = depth0.shape
+        N = scene_dict["n_frames"]
+        extrinsics = scene_dict["extrinsics"]  # (N, 4, 4)
+        T_ref = extrinsics[ref_frame]  # reference camera-to-world
 
-        completion_mode = key_cfg["bg_completion_mode"]
-        if completion_mode == "plane":
-            # assume the masked region is the ground, and using ground plane for geometry completion
-            depth_bg = plane_fill(depth0, K, ground_mask, object_mask)
-        else:
-            # use monocular depth prediction for geometry completion
-            print(f"[Info] [{key}] predicting depth with MoGe-2 ...")
-            gpu_id = key_cfg["gpu"]
-            device = torch.device(f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu")
-            depth_pd = run_moge_depth(bg_img, device)
+        # ── Per-frame mask lookup from mask_dict ──
+        mask_dict = scene_dict.get("mask", {})
 
-            # align the depth scale of current bg depth prediction and original image depth prediction
-            valid_mask = (~object_mask) # align using non-masked region 
-            a, b = robust_scale_shift_align(
-                pred_depth=depth_pd,
-                ref_depth=depth0,
-                mask=valid_mask.astype(np.uint8),
-                iters=5,
-                huber_delta=0.02
-            )
-            depth_align = (a * depth_pd + b).astype(np.float32)
-            depth_bg = depth0.copy()
-            depth_bg[object_mask] = depth_align[object_mask]
+        def get_object_mask_for_frame(frame_idx):
+            """Build a combined object mask for a given frame from the mask dict."""
+            frame_objs = mask_dict.get(frame_idx, {})
+            accum = np.zeros((H, W), dtype=bool)
+            for oid, obj in frame_objs.items():
+                name = obj["name"].lower()
+                if "ground" not in name:
+                    accum |= obj["mask"]
+            return dilate_mask(accum, pixels=key_cfg["obj_dilate_pixels"], shape="ellipse")
 
-        scene_dict["recon"]["bg_depth"] = depth_bg.astype(np.float32)
-        scene_dict["recon"]["fg_depth"] = depth0.astype(np.float32)
-        bg_pts = depth_to_points(depth_bg, K)
+        # ── Multi-frame point cloud fusion ──
+        voxel_size = key_cfg.get("bg_voxel_size", 0.005)
+        all_pts = []
+        all_colors = []
+
+        #for i in range(0, min(48, len(scene_dict["depths"])), 20):
+        #for i in range(1):
+        for i in [1, 6, 16, 22, 27, 32]:
+            depth_bg = scene_dict["bg_depths"][i]   # depth from bg-inpainted image
+            img_i = scene_dict["recon"]["backgrounds"][i]
+            obj_mask_i = get_object_mask_for_frame(i)
+            depth_orig = scene_dict["depths"][i]     # original depth
+            # For the reference frame, use the inpainted background image and
+            # fill the object region's depth (plane or moge).
+            '''if i == ref_frame:
+                completion_mode = key_cfg["bg_completion_mode"]
+                if completion_mode == "plane":
+                    depth_bg = plane_fill(depth_orig, K, ground_mask, obj_mask_i)
+                else:
+                    depth_bg = depth_orig.copy()
+                    
+                    frame_objs = mask_dict.get(ref_frame, {})
+                    per_obj_bg_depths = scene_dict.get("recon", {}).get("per_obj_bg_depths", {}).get(ref_frame, {})
+                    
+                    if not per_obj_bg_depths:
+                        print(f"[Warning] [{key}] No pre-computed per-object bg depths found for frame {ref_frame}")
+                        
+                    for oid, obj in frame_objs.items():
+                        name = obj["name"].lower()
+                        if "ground" in name:
+                            continue
+                            
+                        # Single object mask
+                        single_obj_mask = dilate_mask(obj["mask"], pixels=key_cfg["obj_dilate_pixels"], shape="ellipse")
+                        
+                        if oid in per_obj_bg_depths:
+                            depth_align = per_obj_bg_depths[oid]
+                            depth_bg[single_obj_mask] = depth_align[single_obj_mask]
+                        else:
+                            print(f"[Warning] [{key}] No aligned depth found for obj {oid} '{name}'")'''
+
+            #depth_bg = scene_dict["depths"][i]   # depth from bg-inpainted image
+            #img_i = scene_dict["images"][i]
+
+            # Unproject to camera-i local 3D
+            pts_cam_i = depth_to_points(depth_bg, K)  # (H*W, 3)
+            colors_i = img_i.reshape(-1, 3) / 255.0
+
+            # Mask out object pixels (keep only background)
+            '''if i != ref_frame:
+                bg_mask_i = ~obj_mask_i.ravel()
+                pts_cam_i = pts_cam_i[bg_mask_i]
+                colors_i = colors_i[bg_mask_i]'''
+
+            # Transform: cam_i → world → cam_ref
+            T_cam_i = extrinsics[i]  # cam_i to world
+            T_ref_from_i = np.linalg.inv(T_ref) @ T_cam_i  # 4x4
+            R = T_ref_from_i[:3, :3].astype(np.float32)
+            t = T_ref_from_i[:3, 3].astype(np.float32)
+            pts_in_ref = (pts_cam_i @ R.T) + t  # (M, 3)
+
+            all_pts.append(pts_in_ref)
+            all_colors.append(colors_i)
+
+        merged_pts = np.concatenate(all_pts, axis=0)
+        merged_colors = np.concatenate(all_colors, axis=0)
+
+        # Remove invalid points
+        valid = np.all(np.isfinite(merged_pts), axis=1) & (merged_pts[:, 2] > 0)
+        merged_pts = merged_pts[valid]
+        merged_colors = merged_colors[valid]
+
+        # Voxel downsample
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(merged_pts)
+        pcd.colors = o3d.utility.Vector3dVector(merged_colors)
+        pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
+        print(f'After voxel downsample: {len(pcd.points)} points')
+
+        # Aggressive: more neighbors, tighter std_ratio, then radius outlier removal
+        pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.0)
+        print(f'After statistical outlier removal: {len(pcd.points)} points')
+
+        pcd, _ = pcd.remove_radius_outlier(nb_points=10, radius=0.05)
+        print(f'After radius outlier removal: {len(pcd.points)} points')
+
+        bg_pts = np.asarray(pcd.points, dtype=np.float32)
+        bg_colors = np.asarray(pcd.colors, dtype=np.float32)
+        bg_color_pts = np.concatenate([bg_pts, bg_colors], axis=-1)  # (M, 6)
+        '''bg_pts = depth_to_points(depth_bg, K)
         bg_colors = bg_img.reshape(-1,3) / 255.
-        bg_color_pts = np.concatenate([bg_pts.reshape(H,W,3), bg_colors.reshape(H,W,3)], -1)
-        fg_pts = depth_to_points(depth0, K)
-        fg_colors = fg_img.reshape(-1,3) / 255.
-        fg_color_pts = np.concatenate([fg_pts.reshape(H,W,3), fg_colors.reshape(H,W,3)], -1)
-        scene_dict["recon"]["bg_pts"] = bg_color_pts.astype(np.float32) # (H, W, 6) xyzrgb rgb in [0,1]
-        scene_dict["recon"]["fg_pts"] = fg_color_pts.astype(np.float32) # (H, W, 6) xyzrgb rgb in [0,1]
+        bg_color_pts = np.concatenate([bg_pts.reshape(H,W,3), bg_colors.reshape(H,W,3)], -1)'''
+
+        # Foreground point cloud (reference frame only, unchanged)
+        # fg_pts = depth_to_points(depth0, K)
+        # fg_colors = fg_img.reshape(-1, 3) / 255.
+        # fg_color_pts = np.concatenate([fg_pts.reshape(H, W, 3), fg_colors.reshape(H, W, 3)], -1)
+        
+        # ── Extended: Multi-frame foreground point cloud ──
+        all_fg_pts = []
+        all_fg_colors = []
+        for i in [1, 6, 16, 22, 27, 32]:
+            depth_i = scene_dict["depths"][i]
+            img_i = scene_dict["images"][i]
+            
+            pts_cam_i = depth_to_points(depth_i, K)
+            colors_i = img_i.reshape(-1, 3) / 255.0
+
+            T_cam_i = extrinsics[i]
+            T_ref_from_i = np.linalg.inv(T_ref) @ T_cam_i
+            R = T_ref_from_i[:3, :3].astype(np.float32)
+            t = T_ref_from_i[:3, 3].astype(np.float32)
+            pts_in_ref = (pts_cam_i @ R.T) + t
+
+            all_fg_pts.append(pts_in_ref)
+            all_fg_colors.append(colors_i)
+
+        merged_fg_pts = np.concatenate(all_fg_pts, axis=0)
+        merged_fg_colors = np.concatenate(all_fg_colors, axis=0)
+            
+        valid_fg = np.all(np.isfinite(merged_fg_pts), axis=1) & (merged_fg_pts[:, 2] > 0)
+        merged_fg_pts = merged_fg_pts[valid_fg]
+        merged_fg_colors = merged_fg_colors[valid_fg]
+
+        pcd_fg = o3d.geometry.PointCloud()
+        pcd_fg.points = o3d.utility.Vector3dVector(merged_fg_pts)
+        pcd_fg.colors = o3d.utility.Vector3dVector(merged_fg_colors)
+        pcd_fg = pcd_fg.voxel_down_sample(voxel_size=voxel_size)
+        pcd_fg, _ = pcd_fg.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.0)
+        pcd_fg, _ = pcd_fg.remove_radius_outlier(nb_points=10, radius=0.05)
+
+        fg_pts = np.asarray(pcd_fg.points, dtype=np.float32)
+        fg_colors = np.asarray(pcd_fg.colors, dtype=np.float32)
+        fg_color_pts = np.concatenate([fg_pts, fg_colors], axis=-1)  # (M, 6)
+
+        # Store results
+        scene_dict["recon"]["bg_depth"] = depth_bg.astype(np.float32)  # ref frame depth (for compat)
+        scene_dict["recon"]["fg_depth"] = depth0.astype(np.float32)
+        scene_dict["recon"]["bg_pts"] = bg_color_pts.astype(np.float32)  # (M, 6) xyzrgb, unstructured
+        scene_dict["recon"]["fg_pts"] = fg_color_pts.astype(np.float32)  # (M, 6) xyzrgb unstructured
         key_scene_dicts[key] = scene_dict
         with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
             pickle.dump(scene_dict, f)
@@ -211,7 +281,7 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         # exports
         export_cloud(fg_pts, fg_colors, recon_dir / "foreground_points.ply")
         export_cloud(bg_pts, bg_colors, recon_dir / "background_points.ply")
-        print(f"[Info] [{key}] geometry inpainting done.\n")
+        print(f"[Info] [{key}] multi-frame geometry inpainting done.\n")
     return key_scene_dicts
 
 if __name__ == "__main__":

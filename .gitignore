@@ -211,3 +211,13 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Large Files and Untracked
+DL3DV-10K/
+*.deb
+*.deb.*
+*.run
+sysid_output/
+*.png
+third_party/map-anything/
+third_party/sam3/

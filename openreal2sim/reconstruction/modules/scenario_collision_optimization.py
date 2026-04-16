@@ -180,8 +180,14 @@ def scenario_collision_optimization(keys, key_scene_dicts, key_cfgs):
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
+        info = scene_dict.get("info", {})
+        objects = info.get("objects", {})
+        if not objects:
+            print(f"[Warning] No objects found in scene_dict['info'] for key: {key}. Skipping collision optimization.")
+            continue
+
         # per-object refine
-        for oid, obj in scene_dict["info"]["objects"].items():
+        for oid, obj in objects.items():
             name = obj["name"]
             print(f"[Info] [{key}] Refining {oid}_{name}...")
             in_path = obj["fdpose"]

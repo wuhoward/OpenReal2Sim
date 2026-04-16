@@ -104,6 +104,7 @@ def add_mask(segmented_video: object, mask_dict: object, frame_idx:int, name:str
 
 def propagate_maks(segmented_video: object, output_directory: Path):
     cur_idx=segmented_video.get("cur",0);     
+    print(segmented_video.keys())
     mask_dict = segmented_video["mask"]
     objects=mask_dict.get(0,{}) 
 

@@ -65,9 +65,9 @@ services:
       # - WAYLAND_DISPLAY=${WAYLAND_DISPLAY}
       # - XDG_RUNTIME_DIR=/run/user/${UID}
       # - XDG_SESSION_TYPE=wayland
-    devices:
-      - /dev/dri:/dev/dri # add: direct rendering device (helps GUI/GL)
-    # ipc: host                          # add: larger /dev/shm helps Isaac
+      #devices:
+      #- /dev/dri:/dev/dri # add: direct rendering device (helps GUI/GL)
+      # ipc: host                          # add: larger /dev/shm helps Isaac
     shm_size: "16g" # add: extra SHM for stability
     stdin_open: true
     tty: true
@@ -89,8 +89,8 @@ services:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
       - MUJOCO_GL=glfw
-    devices:
-      - /dev/dri:/dev/dri
+    #devices:
+    #   - /dev/dri:/dev/dri
     shm_size: "2g"
     stdin_open: true
     tty: true

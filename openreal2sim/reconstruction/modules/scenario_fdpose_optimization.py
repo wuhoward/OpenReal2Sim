@@ -352,7 +352,7 @@ def scenario_fdpose_optimization(keys, key_scene_dicts, key_cfgs):
 
             track_vis_dir = droot / "track_vis"
             genvideo_out = base_dir / f"outputs/{key}/reconstruction/objects/{oid}_{oname}_fdpose.mp4"
-            export_debug_track_as_video(track_vis_dir=track_vis_dir, output_mp4_path=genvideo_out, fps=20)
+            # export_debug_track_as_video(track_vis_dir=track_vis_dir, output_mp4_path=genvideo_out, fps=20)
 
             # record the relative object pose trajectory (w.r.t. frame-0)
             all_poses_np = np.stack(all_poses, axis=0)

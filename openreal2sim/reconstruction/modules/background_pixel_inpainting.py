@@ -63,7 +63,8 @@ def background_pixel_inpainting(keys, key_scene_dicts, key_cfgs):
     for key in keys:
         # ---------- paths per key ----------
         scene_dict = key_scene_dicts[key]
-        input_image = scene_dict["images"][0]  # H x W x 3, uint8
+        frame_to_reconstruct = key_cfgs[key]["frame_to_reconstruct"]
+        input_image = scene_dict["images"][frame_to_reconstruct]  # H x W x 3, uint8
         recon_dir = base_dir / f'outputs/{key}/reconstruction'
         recon_dir.mkdir(parents=True, exist_ok=True)
         pil_image = Image.fromarray(input_image)

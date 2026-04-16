@@ -33,7 +33,7 @@ RUN sed -i 's|auto __raw = __to_address(__r.get())|auto __raw = std::__to_addres
     /usr/include/c++/11/bits/shared_ptr_base.h
 
 
-ENV TORCH_CUDA_ARCH_LIST="8.9+PTX"
+ENV TORCH_CUDA_ARCH_LIST="8.0+PTX"
 # curobo
 RUN echo $HOME
 RUN git clone https://github.com/NVlabs/curobo.git "$HOME/curobo" && \
@@ -55,4 +55,20 @@ RUN git clone https://github.com/PointsCoder/IsaacLab.git "$HOME/IsaacLab" && \
 # curobo changes the numpy version from 1.23.4 to 2.x, need to get it back
 RUN pip install loguru rich numpy==1.23.4
 
-ENV PYTHONPATH=/app:$HOME/third_party
+RUN cd /
+COPY third_party/graspnetAPI /app/third_party/graspnetAPI
+RUN cd /app/third_party/graspnetAPI && pip install -e .
+
+COPY third_party/graspness_unofficial /app/third_party/graspness_unofficial
+RUN cd /app/third_party/graspness_unofficial/pointnet2 && python -m pip install --no-cache-dir -v --no-build-isolation .
+RUN cd /app/third_party/graspness_unofficial/knn && python -m pip install --no-cache-dir -v --no-build-isolation .
+
+RUN export CC=gcc-12
+RUN export CXX=g++-12
+COPY third_party/MinkowskiEngine /app/third_party/MinkowskiEngine
+RUN cd /app/third_party/MinkowskiEngine && python setup.py install --blas=openblas --force_cuda
+
+# -------------------------------------------------------------------------
+# Runtime env
+# -------------------------------------------------------------------------
+ENV PYTHONPATH=/app:/app/third_party:/app/third_party/graspness_unofficial/pointnet2:

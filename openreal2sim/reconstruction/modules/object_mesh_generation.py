@@ -86,26 +86,32 @@ def save_object_png(orig_img: Image.Image,
     crop_rgb.save(out_png)
 
 
-def load_obj_masks(data: dict):
+def load_obj_masks_all_frames(data: dict):
     """
-    Return object list for frame-0:
-        [{'mask': bool array, 'name': name, 'bbox': (x1,y1,x2,y2)}, ...]
+    Collect objects across ALL frames.
+    Returns:
+        dict  {oid: {'oid': oid, 'name': name,
+                     'frames': [{'frame_idx': int, 'mask': array, 'bbox': tuple}, ...]}}
     Filter out names: 'ground' / 'hand' / 'robot'
     """
-    frame_objs = data.get(0, {})  # only frame 0
-    objs = []
-    for oid, item in frame_objs.items():
-        lbl = item["name"]
-        if lbl in ("ground", "hand", "robot"):
-            continue
-        objs.append({
-            "oid":  oid,
-            "mask":  item["mask"].astype(bool),
-            "name": lbl,
-            "bbox":  item["bbox"]          # used for cropping
-        })
-    # Keep original behavior: sort by mask area (desc)
-    objs.sort(key=lambda x: int(x["oid"]))
+    objs = {}  # oid -> info
+    for frame_idx in sorted(data.keys()):
+        frame_objs = data[frame_idx]
+        for oid, item in frame_objs.items():
+            lbl = item["name"]
+            if lbl in ("ground", "hand", "robot"):
+                continue
+            if oid not in objs:
+                objs[oid] = {
+                    "oid": oid,
+                    "name": lbl,
+                    "frames": [],
+                }
+            objs[oid]["frames"].append({
+                "frame_idx": frame_idx,
+                "mask": item["mask"].astype(bool),
+                "bbox": item["bbox"],
+            })
     return objs
 
 # ------------------------------------------------------------------
@@ -124,52 +130,58 @@ def object_mesh_generation(keys, key_scene_dicts, key_cfgs):
         print(f"[Info] Processing {key}...\n")
         scene_dict = key_scene_dicts[key]
         key_cfg = key_cfgs[key]
-        objs = load_obj_masks(scene_dict["mask"])
+        objs = load_obj_masks_all_frames(scene_dict["mask"])
 
         out_dir = output_dir / key / "reconstruction" / "objects"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        orig_img = Image.fromarray(scene_dict["images"][0], mode="RGB")
+        images = scene_dict["images"]  # [N, H, W, 3]
 
         object_meta = {}
-        # fixed seed kept (not used internally by these calls but preserved for parity)
-        seed = random.randint(0, 99999)
-        # generate object mesh for each object
-        for idx, item in enumerate(objs):
-            mask  = item['mask'].astype(bool)
+        # generate object mesh for each object using ALL frames
+        for idx, (oid, item) in enumerate(objs.items()):
             name = item['name']
-            stem  = f"{item['oid']}_{name}"
-            png_path = out_dir / f"{stem}.png"
+            stem = f"{oid}_{name}"
 
-            # 1) save transparent PNG
-            save_object_png(orig_img, mask, png_path)
-            print(f"[Info] [{key}] saved crop → {png_path}")
+            # 1) save one transparent PNG crop per frame
+            all_crops = []
+            first_mask = None
+            indice_to_use = [1, 8]
+            for finfo in [item['frames'][x] for x in indice_to_use]:
+                fidx = finfo['frame_idx']
+                if finfo['bbox'][2] == finfo['bbox'][0] or finfo['bbox'][3] == finfo['bbox'][1]:
+                    continue
+                frame_img = Image.fromarray(images[fidx], mode="RGB")
+                frame_png = out_dir / f"{stem}_f{fidx}.png"
+                save_object_png(frame_img, finfo['mask'], frame_png, bbox=finfo['bbox'])
+                crop_rgba = Image.open(frame_png).convert("RGBA")
+                all_crops.append(crop_rgba)
+                if first_mask is None:
+                    first_mask = finfo['mask']
+            print(f"[Info] [{key}] saved {len(all_crops)} crops for {stem}")
 
-            # 2) Hunyuan3D shape + texture
-            img_rgba = Image.open(png_path).convert("RGBA")
-            if img_rgba.mode == 'RGB':  # fallback: ensure RGBA
-                img_rgba = rembg(img_rgba)
+            # 2) Hunyuan3D shape + texture (pass all per-frame crops)
             # shape generation
-            mesh = pipeline_shapegen(image=img_rgba)[0]
+            mesh = pipeline_shapegen(image=all_crops)[0]
             # simplify mesh for much faster texturing
             for cleaner in [FloaterRemover(), DegenerateFaceRemover(), FaceReducer()]:
                 mesh = cleaner(mesh)
             print(f"[Info] [{key}] Hunyuan3D shape done for {stem}")
             # texturing
-            mesh = pipeline_texgen(mesh, image=img_rgba)
+            mesh = pipeline_texgen(mesh, image=all_crops)
             print(f"[Info] [{key}] Hunyuan3D texture done for {stem}")
 
             mesh.export(out_dir / f"{stem}.glb")
 
-            # 3) update scene_dict & save mask
+            # 3) update scene_dict & save mask (use first frame's mask for downstream)
             mask_png = out_dir / f"{stem}_mask.jpg"
-            Image.fromarray(mask.astype(np.uint8) * 255).save(mask_png)
+            Image.fromarray(first_mask.astype(np.uint8) * 255).save(mask_png)
 
-            object_meta[item['oid']] = {
-                "oid": item['oid'],
+            object_meta[oid] = {
+                "oid": oid,
                 "name": name,
                 "glb": str(out_dir / f"{stem}.glb"),
-                "mask": mask,
+                "mask": first_mask,
             }
 
             print(f"[Info] [{key}] Hunyuan3D finished for {stem}")

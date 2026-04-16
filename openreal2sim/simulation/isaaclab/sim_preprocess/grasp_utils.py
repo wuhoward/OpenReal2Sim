@@ -5,7 +5,7 @@ import time
 import torch
 from typing import List
 import open3d as o3d
-from graspnetAPI import GraspGroup
+from graspnetAPI.grasp import GraspGroup
 from pathlib import Path
 base_dir = Path.cwd()
 from graspness_unofficial.models.graspnet import GraspNet, pred_decode
@@ -16,7 +16,7 @@ from scipy.spatial.transform import Rotation as R
 
 grasp_cfgs = {
     "save_files": False,
-    "checkpoint_path": "/home/isaac/third_party/graspness_unofficial/ckpt/minkuresunet_kinect.tar", #hardcode path
+    "checkpoint_path": "./third_party/graspness_unofficial/ckpt/minkuresunet_kinect.tar", #hardcode path
     "seed_feat_dim": 512,
     "camera": "kinect",
     "num_point": 80000,

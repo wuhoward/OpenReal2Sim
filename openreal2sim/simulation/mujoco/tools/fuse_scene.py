@@ -24,6 +24,7 @@ from utils.robot_placement import compute_robot_pose_from_scene
 
 
 MUJOCO_ROOT = MUJOCO_DIR
+DEFAULT_ENV_SCENE_PATH = MUJOCO_ROOT / "assets/robots/franka_emika_panda" / "scene.xml"
 DEFAULT_ROBOT_PATH = MUJOCO_ROOT / "assets/robots/franka_emika_panda"
 DEFAULT_CONSTANTS_PATH = MUJOCO_ROOT / "config" / "constants.yaml"
 
@@ -33,27 +34,31 @@ def main(
     outputs_root: Path = Path("outputs"),
     demo_path: Optional[Path] = None,
     asset_path: Optional[Path] = None,
-    robot_path: Path = DEFAULT_ROBOT_PATH,
+    env_scene: Path = DEFAULT_ENV_SCENE_PATH,
     output: Optional[Path] = None,
     constants_path: Path = DEFAULT_CONSTANTS_PATH,
-    object_mass: List[str] = [],
+    physical_properties: Optional[Path] = None,
     default_mass: float = 0.2,
     groundplane_height: float = 0.0,
+    include_robot: bool = False,
+    robot_path: Path = DEFAULT_ROBOT_PATH,
     robot_pose: Optional[List[float]] = None,
 ) -> int:
-    """Fuse robot MJCF with reconstructed assets.
+    """Fuse environment MJCF with reconstructed assets.
 
     Args:
         scene_name: Scene name in outputs/<scene_name>/simulation/
         outputs_root: Root directory containing outputs
         demo_path: Path to demo folder
         asset_path: Directory that stores MJCF asset packages
-        robot_path: Directory that contains panda.xml and scene.xml
+        env_scene: Path to environment scene.xml (lights, ground, skybox)
         output: Path for fused XML
         constants_path: Path to constants YAML file
-        object_mass: Object masses as key=value pairs
+        physical_properties: Path to JSON file containing object mass and diaginertia
         default_mass: Default mass for objects not specified
         groundplane_height: Height of the ground plane
+        include_robot: Whether to include the robot in the scene
+        robot_path: Directory that contains panda.xml (used when include_robot=True)
         robot_pose: Manual robot pose [x, y, z, qw, qx, qy, qz]
     """
     # Scene mode: work with outputs/<scene_name>/simulation/
@@ -68,10 +73,6 @@ def main(
     else:
         demo_path = demo_path.expanduser().resolve()
         asset_path = (asset_path or demo_path).expanduser().resolve()
-
-    robot_path = robot_path.expanduser().resolve()
-    robot_scene_xml = robot_path / "scene.xml"
-    robot_panda_xml = robot_path / "panda.xml"
 
     scene_config = load_scene_config(demo_path)
     object_metadata = load_object_metadata(asset_path, scene_config)
@@ -96,7 +97,6 @@ def main(
     material_specular = constants["material"]["specular"]
     material_shininess = constants["material"]["shininess"]
     
-    robot_asset_prefix = "../../../../openreal2sim/simulation/mujoco/assets/robots/franka_emika_panda"
     
     # Load collision defaults
     collision_defaults = CollisionDefaults(
@@ -113,56 +113,66 @@ def main(
         friction=constants["contact_pair"]["friction"],
     )
 
-    # Parse object masses from CLI (key=value format)
-    mass_dict = {}
-    if object_mass:
-        for item in object_mass:
-            if "=" not in item:
-                logger.error(f"Invalid mass format: '{item}'. Expected key=value format (e.g., spoon=0.05)")
-                return 1
-            key, value = item.split("=", 1)
-            try:
-                mass_dict[key] = float(value)
-            except ValueError:
-                logger.error(f"Invalid mass value for '{key}': '{value}' is not a number")
-                return 1
+    # Load physical properties from JSON
+    phys_props = {}
+    if physical_properties is not None:
+        physical_properties = physical_properties.expanduser().resolve()
+        if physical_properties.exists():
+            import json
+            with open(physical_properties, "r") as f:
+                phys_props = json.load(f)
+            logger.info(f"Loaded physical properties from {physical_properties}")
+        else:
+            logger.warning(f"Physical properties file not found: {physical_properties}")
 
-    # Build masses dict for all objects
-    masses = {}
+    # Build properties dict for all objects
+    object_physics = {}
     for obj_cfg in scene_config["objects"].values():
         obj_name = obj_cfg["name"]
-        if obj_name in mass_dict:
-            masses[obj_name] = mass_dict[obj_name]
-            logger.info(f"Using mass from CLI for '{obj_name}': {mass_dict[obj_name]} kg")
+        obj_physics = phys_props.get(obj_name, {})
+        
+        mass = obj_physics.get("mass", default_mass)
+        pos = obj_physics.get("pos", None)
+        diaginertia = obj_physics.get("diaginertia", None)
+        
+        object_physics[obj_name] = {
+            "pos": pos,
+            "mass": mass,
+            "diaginertia": diaginertia
+        }
+        if obj_name in phys_props:
+            logger.info(f"Using JSON physical properties for '{obj_name}'")
         else:
-            masses[obj_name] = default_mass
-            logger.warning(f"No mass specified for '{obj_name}', using default: {default_mass} kg")
+            logger.warning(f"No properties specified for '{obj_name}', using default mass: {default_mass} kg")
 
-    # Compute or load robot pose
-    if robot_pose:
-        # Manual pose provided
-        logger.info(f"Using manual robot pose: {robot_pose}")
-    elif "robot_cfg" in scene_config and "robot_pose" in scene_config["robot_cfg"]:
-        # Pose already in scene.json
-        robot_pose = scene_config["robot_cfg"]["robot_pose"]
-        logger.info(f"Using robot pose from scene.json: {robot_pose}")
-    else:
-        # Compute from heuristics
-        robot_pose = compute_robot_pose_from_scene(scene_config, None)
-        logger.info(f"Computed robot pose: {robot_pose}")
+    # Robot setup (conditional)
+    robot_asset_prefix = None
+    robot_panda_xml = None
+    if include_robot:
+        robot_path = robot_path.expanduser().resolve()
+        robot_panda_xml = robot_path / "panda.xml"
+        robot_asset_prefix = "../../../../openreal2sim/simulation/mujoco/assets/robots/franka_emika_panda"
 
-    # Store robot pose in scene_config for fusion
-    if "robot_cfg" not in scene_config:
-        scene_config["robot_cfg"] = {}
-    scene_config["robot_cfg"]["robot_pose"] = robot_pose
+        # Compute or load robot pose
+        if robot_pose:
+            logger.info(f"Using manual robot pose: {robot_pose}")
+        elif "robot_cfg" in scene_config and "robot_pose" in scene_config["robot_cfg"]:
+            robot_pose = scene_config["robot_cfg"]["robot_pose"]
+            logger.info(f"Using robot pose from scene.json: {robot_pose}")
+        else:
+            robot_pose = compute_robot_pose_from_scene(scene_config, None)
+            logger.info(f"Computed robot pose: {robot_pose}")
+
+        if "robot_cfg" not in scene_config:
+            scene_config["robot_cfg"] = {}
+        scene_config["robot_cfg"]["robot_pose"] = robot_pose
 
     fusion = SceneFusion(
         asset_root=asset_path,
-        masses=masses,
+        object_physics=object_physics,
         z_offset=z_offset,
         inertia_scale=inertia_scale,
         freejoint_damping=freejoint_damping,
-        robot_asset_prefix=robot_asset_prefix,
         collision_defaults=collision_defaults,
         contact_params=contact_params,
         groundplane_height=groundplane_height,
@@ -173,13 +183,16 @@ def main(
         solver_noslip_iterations=solver_noslip_iterations,
         material_specular=material_specular,
         material_shininess=material_shininess,
+        include_robot=include_robot,
+        robot_asset_prefix=robot_asset_prefix,
     )
 
+    env_scene = env_scene.expanduser().resolve()
     tree = fusion.fuse(
-        robot_scene_path=robot_scene_xml,
-        robot_panda_path=robot_panda_xml,
+        env_scene_path=env_scene,
         scene_config=scene_config,
         object_metadata=object_metadata,
+        robot_panda_path=robot_panda_xml,
     )
 
     output_path = (output or (demo_path / "scene.xml")).expanduser().resolve()

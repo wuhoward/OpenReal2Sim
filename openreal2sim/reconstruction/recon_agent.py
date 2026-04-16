@@ -24,11 +24,11 @@ class ReconAgent:
                 scene_dict = pickle.load(f)
             self.key_scene_dicts[key] = scene_dict
         self.stages = [
-            "mask_propagation",
-            "background_pixel_inpainting",
+            #"mask_propagation",
+            #"background_pixel_inpainting",
             "background_point_inpainting",
             "background_mesh_generation",
-            "object_mesh_generation",
+            #"object_mesh_generation",
             "scenario_construction",
             "scenario_fdpose_optimization",
             "scenario_collision_optimization"
@@ -63,10 +63,11 @@ class ReconAgent:
             scene_json["background"] = {"registered": str(new_bg_glb_path)}
             shutil.copy(bg_glb_path, new_bg_glb_path)
 
-            scene_glb_path = scene_json["scene_mesh"]["optimized"]
-            new_scene_glb_path = save_dir / Path(scene_glb_path).name
-            scene_json["scene_mesh"] = {"optimized": str(new_scene_glb_path)}
-            shutil.copy(scene_glb_path, new_scene_glb_path)
+            if "scenario_collision_optimization" in self.stages:
+                scene_glb_path = scene_json["scene_mesh"]["optimized"]
+                new_scene_glb_path = save_dir / Path(scene_glb_path).name
+                scene_json["scene_mesh"] = {"optimized": str(new_scene_glb_path)}
+                shutil.copy(scene_glb_path, new_scene_glb_path)
 
             for oid, obj in scene_json["objects"].items():
                 obj_glb_path = obj["optimized"]
