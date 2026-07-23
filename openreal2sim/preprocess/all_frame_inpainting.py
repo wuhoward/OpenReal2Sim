@@ -21,14 +21,20 @@ Note:
 
 
 import os
+import sys
 import torch
 from pathlib import Path
-import sys
 from PIL import Image
 import numpy as np
 import pickle
 import cv2
 import yaml
+
+# Lazy-loading helper for images stored in NPZ rather than scene.pkl
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from openreal2sim.utils.npz_io import load_images_from_scene
 
 # ---------------- basic paths ----------------
 base_dir = Path.cwd()
@@ -77,10 +83,24 @@ def _build_masks_for_frame(mask_dict, frame_id):
     return mask_accum, ground_accum
 
 
-def all_frame_inpainting(config_file: str = "config/config.yaml", key_name: str = None):
-    """Run ObjectClear inpainting on all frames for each key."""
-    with open(config_file, "r") as f:
-        cfg = yaml.safe_load(f)
+def all_frame_inpainting(
+    config_file: str = "config/config.yaml",
+    key_name: str = None,
+    cfg_dict: dict = None,
+):
+    """Run ObjectClear inpainting on all frames for each key.
+
+    Parameters
+    ----------
+    cfg_dict:
+        Optional in-memory config dict (same shape as config.yaml).
+        When provided, *config_file* is ignored.
+    """
+    if cfg_dict is not None:
+        cfg = cfg_dict
+    else:
+        with open(config_file, "r") as f:
+            cfg = yaml.safe_load(f)
 
     from utils.compose_config import compose_configs
 
@@ -94,10 +114,15 @@ def all_frame_inpainting(config_file: str = "config/config.yaml", key_name: str 
     # Load scene dicts
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
-        with open(scene_pkl, 'rb') as f:
-            key_scene_dicts[key] = pickle.load(f)
+        try:
+            scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
+            with open(scene_pkl, 'rb') as f:
+                key_scene_dicts[key] = pickle.load(f)
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in all_frame_inpainting.py: {e}")
+            import traceback
+            traceback.print_exc()
     # Hyperparameters
     USE_FP16 = True
     SEED = 300000
@@ -120,160 +145,166 @@ def all_frame_inpainting(config_file: str = "config/config.yaml", key_name: str 
     ).to(device)
 
     for key in keys:
-        scene_dict = key_scene_dicts[key]
-        images = scene_dict["images"]  # [N, H, W, 3], uint8
-        n_frames = scene_dict["n_frames"]
+        try:
+            scene_dict = key_scene_dicts[key]
+            images = load_images_from_scene(scene_dict)  # [N, H, W, 3], uint8
+            n_frames = scene_dict.get("n_frames", images.shape[0])
 
-        recon_dir = base_dir / f'outputs/{key}/reconstruction'
-        recon_dir.mkdir(parents=True, exist_ok=True)
-        bg_dir = recon_dir / 'backgrounds'
-        obj_mask_dir = recon_dir / 'object_masks'
-        gnd_mask_dir = recon_dir / 'ground_masks'
-        bg_dir.mkdir(parents=True, exist_ok=True)
-        obj_mask_dir.mkdir(parents=True, exist_ok=True)
-        gnd_mask_dir.mkdir(parents=True, exist_ok=True)
 
-        # ---------- check masks ----------
-        mask_dict = scene_dict.get("mask", None)
-        if mask_dict is None:
-            print(f'[Error] No masks found in {key}/scene/scene.pkl, '
-                  f'please run segmentation_annotator + mask_propagation first!')
-            continue
+            recon_dir = base_dir / f'outputs/{key}/reconstruction'
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            bg_dir = recon_dir / 'backgrounds'
+            obj_mask_dir = recon_dir / 'object_masks'
+            gnd_mask_dir = recon_dir / 'ground_masks'
+            bg_dir.mkdir(parents=True, exist_ok=True)
+            obj_mask_dir.mkdir(parents=True, exist_ok=True)
+            gnd_mask_dir.mkdir(parents=True, exist_ok=True)
 
-        # Per-frame inpainting results
-        all_backgrounds = []
-        all_object_masks = []
-        all_ground_masks = []
-
-        for frame_id in range(n_frames):
-            print(f'[{key}] Processing frame {frame_id + 1}/{n_frames}')
-
-            input_image = images[frame_id]  # H x W x 3, uint8
-            pil_image = Image.fromarray(input_image)
-
-            # Build masks for this frame
-            mask_accum, ground_accum = _build_masks_for_frame(mask_dict, frame_id)
-
-            if mask_accum is None:
-                print(f'[Warning] [{key}] No object mask found for frame {frame_id}, skipping inpainting.')
-                all_backgrounds.append(np.ascontiguousarray(input_image))
-                all_object_masks.append(None)
-                all_ground_masks.append(ground_accum)
+            # ---------- check masks ----------
+            mask_dict = scene_dict.get("mask", None)
+            if mask_dict is None:
+                print(f'[Error] No masks found in {key}/scene/scene.pkl, '
+                      f'please run segmentation_annotator + mask_propagation first!')
                 continue
 
-            # Save frame-level mask images
-            cv2.imwrite(str(obj_mask_dir / f'frame_{frame_id:05d}.jpg'), (mask_accum.astype(np.uint8)) * 255)
+            # Per-frame inpainting results
+            all_backgrounds = []
+            all_object_masks = []
+            all_ground_masks = []
 
-            if ground_accum is not None:
-                cv2.imwrite(str(gnd_mask_dir / f'frame_{frame_id:05d}.jpg'), (ground_accum.astype(np.uint8)) * 255)
+            for frame_id in range(n_frames):
+                print(f'[{key}] Processing frame {frame_id + 1}/{n_frames}')
 
-            # Run ObjectClear
-            image_for_model = pil_image.copy()
-            image_for_model = resize_by_short_side(image_for_model, 512, resample=Image.BICUBIC)
-            mask_dilated = dilate_mask(mask_accum.astype(np.uint8) * 255, kernel_size=10)
-            mask_pil = Image.fromarray(mask_dilated)
-            mask_pil = resize_by_short_side(mask_pil, 512, resample=Image.NEAREST)
+                input_image = images[frame_id]  # H x W x 3, uint8
+                pil_image = Image.fromarray(input_image)
 
-            w, h = image_for_model.size
+                # Build masks for this frame
+                mask_accum, ground_accum = _build_masks_for_frame(mask_dict, frame_id)
 
-            result = pipe(
-                prompt="remove the instance of object",
-                image=image_for_model,
-                mask_image=mask_pil,
-                generator=generator,
-                num_inference_steps=NUM_STEPS,
-                strength=STRENGTH,
-                guidance_scale=GUIDANCE_SCALE,
-                height=h,
-                width=w,
-                return_attn_map=False,
-            )
+                if mask_accum is None:
+                    print(f'[Warning] [{key}] No object mask found for frame {frame_id}, skipping inpainting.')
+                    all_backgrounds.append(np.ascontiguousarray(input_image))
+                    all_object_masks.append(None)
+                    all_ground_masks.append(ground_accum)
+                    continue
 
-            fused_img_pil = result.images[0]
-            fused_img_pil = fused_img_pil.resize(pil_image.size)
+                # Save frame-level mask images
+                cv2.imwrite(str(obj_mask_dir / f'frame_{frame_id:05d}.jpg'), (mask_accum.astype(np.uint8)) * 255)
 
-            # Save inpainted frame in backgrounds subfolder
-            fused_img_pil.save(str(bg_dir / f'frame_{frame_id:05d}.jpg'))
+                if ground_accum is not None:
+                    cv2.imwrite(str(gnd_mask_dir / f'frame_{frame_id:05d}.jpg'), (ground_accum.astype(np.uint8)) * 255)
 
-            fused_img_np = np.array(fused_img_pil, dtype=np.uint8)
-            all_backgrounds.append(np.ascontiguousarray(fused_img_np))
-            all_object_masks.append(mask_accum)
-            all_ground_masks.append(ground_accum)
+                # Run ObjectClear
+                image_for_model = pil_image.copy()
+                image_for_model = resize_by_short_side(image_for_model, 512, resample=Image.BICUBIC)
+                mask_dilated = dilate_mask(mask_accum.astype(np.uint8) * 255, kernel_size=10)
+                mask_pil = Image.fromarray(mask_dilated)
+                mask_pil = resize_by_short_side(mask_pil, 512, resample=Image.NEAREST)
 
-            # --- Generate and save per-object semi-inpainted images ---
-            if key_cfgs[key].get("use_per_obj_recon", False):
-                bg_per_obj_dir = recon_dir / 'backgrounds_per_obj'
-                bg_per_obj_dir.mkdir(parents=True, exist_ok=True)
+                w, h = image_for_model.size
+
+                result = pipe(
+                    prompt="remove the instance of object",
+                    image=image_for_model,
+                    mask_image=mask_pil,
+                    generator=generator,
+                    num_inference_steps=NUM_STEPS,
+                    strength=STRENGTH,
+                    guidance_scale=GUIDANCE_SCALE,
+                    height=h,
+                    width=w,
+                    return_attn_map=False,
+                )
+
+                fused_img_pil = result.images[0]
+                fused_img_pil = fused_img_pil.resize(pil_image.size)
+
+                # Save inpainted frame in backgrounds subfolder
+                fused_img_pil.save(str(bg_dir / f'frame_{frame_id:05d}.jpg'))
+
+                fused_img_np = np.array(fused_img_pil, dtype=np.uint8)
+                all_backgrounds.append(np.ascontiguousarray(fused_img_np))
+                all_object_masks.append(mask_accum)
+                all_ground_masks.append(ground_accum)
+
+                # --- Generate and save per-object semi-inpainted images ---
+                if key_cfgs[key].get("use_per_obj_recon", False):
+                    bg_per_obj_dir = recon_dir / 'backgrounds_per_obj'
+                    bg_per_obj_dir.mkdir(parents=True, exist_ok=True)
                 
-                frame_objs = mask_dict.get(frame_id, {})
-                for oid, obj in frame_objs.items():
-                    name = obj["name"].lower()
-                    if "ground" in name:
-                        continue
+                    frame_objs = mask_dict.get(frame_id, {})
+                    for oid, obj in frame_objs.items():
+                        name = obj["name"].lower()
+                        if "ground" in name:
+                            continue
                     
-                    print(f'[{key}] Inpainting object {oid}: {name} out of frame {frame_id}')
+                        print(f'[{key}] Inpainting object {oid}: {name} out of frame {frame_id}')
                     
-                    # Single object mask
-                    obj_dilate_pixels = key_cfgs[key].get("obj_dilate_pixels", 4)
-                    single_obj_mask = dilate_bool_mask(obj["mask"], pixels=obj_dilate_pixels, shape="ellipse")
+                        # Single object mask
+                        obj_dilate_pixels = key_cfgs[key].get("obj_dilate_pixels", 4)
+                        single_obj_mask = dilate_bool_mask(obj["mask"], pixels=obj_dilate_pixels, shape="ellipse")
                     
-                    mask_pil_obj = Image.fromarray((single_obj_mask.astype(np.uint8) * 255))
-                    mask_pil_obj = resize_by_short_side(mask_pil_obj, 512, resample=Image.NEAREST)
+                        mask_pil_obj = Image.fromarray((single_obj_mask.astype(np.uint8) * 255))
+                        mask_pil_obj = resize_by_short_side(mask_pil_obj, 512, resample=Image.NEAREST)
                     
-                    result_obj = pipe(
-                        prompt="remove the instance of object",
-                        image=image_for_model,
-                        mask_image=mask_pil_obj,
-                        generator=generator,
-                        num_inference_steps=NUM_STEPS,
-                        strength=STRENGTH,
-                        guidance_scale=GUIDANCE_SCALE,
-                        height=h,
-                        width=w,
-                        return_attn_map=False,
-                    )
+                        result_obj = pipe(
+                            prompt="remove the instance of object",
+                            image=image_for_model,
+                            mask_image=mask_pil_obj,
+                            generator=generator,
+                            num_inference_steps=NUM_STEPS,
+                            strength=STRENGTH,
+                            guidance_scale=GUIDANCE_SCALE,
+                            height=h,
+                            width=w,
+                            return_attn_map=False,
+                        )
                     
-                    img_for_moge = result_obj.images[0]
-                    img_for_moge = img_for_moge.resize(pil_image.size)
+                        img_for_moge = result_obj.images[0]
+                        img_for_moge = img_for_moge.resize(pil_image.size)
                     
-                    # Save
-                    per_obj_path = bg_per_obj_dir / f'frame_{frame_id:05d}_{oid}_{name}.jpg'
-                    img_for_moge.save(str(per_obj_path))
-        # ---------- backward-compat single-frame outputs (frame 0) ----------
-        # Save foreground.jpg (original frame 0)
-        Image.fromarray(images[0]).save(recon_dir / "foreground.jpg", format="JPEG", quality=100)
-        # Save background.jpg (inpainted frame 0)
-        Image.fromarray(all_backgrounds[0]).save(recon_dir / "background.jpg", format="JPEG", quality=100)
-        # Save object_mask.jpg and ground_mask.jpg for frame 0
-        if all_object_masks[0] is not None:
-            cv2.imwrite(str(recon_dir / 'object_mask.jpg'), (all_object_masks[0].astype(np.uint8)) * 255)
-        if all_ground_masks[0] is not None:
-            cv2.imwrite(str(recon_dir / 'ground_mask.jpg'), (all_ground_masks[0].astype(np.uint8)) * 255)
-        else:
-            print(f'[Warning] No ground mask found for frame 0 in {key}/scene/scene.pkl! '
-                  f'This may affect gravity alignment later.')
+                        # Save
+                        per_obj_path = bg_per_obj_dir / f'frame_{frame_id:05d}_{oid}_{name}.jpg'
+                        img_for_moge.save(str(per_obj_path))
+            # ---------- backward-compat single-frame outputs (frame 0) ----------
+            # Save foreground.jpg (original frame 0)
+            Image.fromarray(images[0]).save(recon_dir / "foreground.jpg", format="JPEG", quality=100)
+            # Save background.jpg (inpainted frame 0)
+            Image.fromarray(all_backgrounds[0]).save(recon_dir / "background.jpg", format="JPEG", quality=100)
+            # Save object_mask.jpg and ground_mask.jpg for frame 0
+            if all_object_masks[0] is not None:
+                cv2.imwrite(str(recon_dir / 'object_mask.jpg'), (all_object_masks[0].astype(np.uint8)) * 255)
+            if all_ground_masks[0] is not None:
+                cv2.imwrite(str(recon_dir / 'ground_mask.jpg'), (all_ground_masks[0].astype(np.uint8)) * 255)
+            else:
+                print(f'[Warning] No ground mask found for frame 0 in {key}/scene/scene.pkl! '
+                      f'This may affect gravity alignment later.')
 
-        # ---------- save in scene_dict ----------
-        if "recon" not in scene_dict:
-            scene_dict["recon"] = {}
+            # ---------- save in scene_dict ----------
+            if "recon" not in scene_dict:
+                scene_dict["recon"] = {}
 
-        # Per-frame data (new)
-        scene_dict["recon"]["backgrounds"] = all_backgrounds    # list of H x W x 3, uint8
-        scene_dict["recon"]["ground_masks"] = all_ground_masks  # list of H x W, bool or None
-        scene_dict["recon"]["object_masks"] = all_object_masks  # list of H x W, bool or None
+            # Per-frame data (new)
+            scene_dict["recon"]["backgrounds"] = all_backgrounds    # list of H x W x 3, uint8
+            scene_dict["recon"]["ground_masks"] = all_ground_masks  # list of H x W, bool or None
+            scene_dict["recon"]["object_masks"] = all_object_masks  # list of H x W, bool or None
 
-        # Backward-compat single-frame data (frame 0)
-        scene_dict["recon"]["background"] = all_backgrounds[0]
-        scene_dict["recon"]["foreground"] = np.ascontiguousarray(np.array(images[0], dtype=np.uint8))
-        scene_dict["recon"]["ground_mask"] = all_ground_masks[0]
-        scene_dict["recon"]["object_mask"] = all_object_masks[0]
+            # Backward-compat single-frame data (frame 0)
+            scene_dict["recon"]["background"] = all_backgrounds[0]
+            scene_dict["recon"]["foreground"] = np.ascontiguousarray(np.array(images[0], dtype=np.uint8))
+            scene_dict["recon"]["ground_mask"] = all_ground_masks[0]
+            scene_dict["recon"]["object_mask"] = all_object_masks[0]
 
-        key_scene_dicts[key] = scene_dict
-        with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
-            pickle.dump(scene_dict, f)
+            key_scene_dicts[key] = scene_dict
+            with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
+                pickle.dump(scene_dict, f)
 
-        print(f'[Info] All-frame inpainting results saved in {recon_dir}')
+            print(f'[Info] All-frame inpainting results saved in {recon_dir}')
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in all_frame_inpainting.py: {e}")
+            import traceback
+            traceback.print_exc()
     return key_scene_dicts
 
 

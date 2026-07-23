@@ -23,7 +23,13 @@ import yaml
 import numpy as np
 import pickle
 
-from utils.compose_config import compose_configs
+from openreal2sim.preprocess.utils.compose_config import compose_configs
+
+# Lazy-loading helper for images stored in NPZ rather than scene.pkl
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from openreal2sim.utils.npz_io import load_images_from_scene
 
 def dilate_bool_mask(binary_mask: np.ndarray, pixels: int = 4, shape: str = "ellipse") -> np.ndarray:
     import cv2
@@ -354,9 +360,10 @@ def run_moge(key_name: str, key_cfgs: dict):
     with open(scene_path, "rb") as f:
         scene_data = pickle.load(f)
 
-    images = scene_data["images"]  # [N, H, W, 3], uint8
+    images = load_images_from_scene(scene_data)  # [N, H, W, 3], uint8
     n_frames = images.shape[0]
     H, W = images.shape[1], images.shape[2]
+
 
     existing_depths = scene_data.get("depths", None)  # [N, H, W] or None
     depths = np.zeros((n_frames, H, W), dtype=np.float32)
@@ -578,7 +585,8 @@ def run_mapanything(key_name: str, key_cfgs: dict):
     scene_path = Path("outputs") / key_name / "scene" / "scene.pkl"
     with open(scene_path, "rb") as f:
         scene_data = pickle.load(f)
-    images = scene_data["images"]  # [N, H, W, 3], uint8
+    images = load_images_from_scene(scene_data)  # [N, H, W, 3], uint8
+
     n_frames = images.shape[0]
     orig_H, orig_W = images.shape[1], images.shape[2]
 
@@ -601,10 +609,10 @@ def run_mapanything(key_name: str, key_cfgs: dict):
             intrinsics[1, :] *= sy
         return depths, intrinsics
 
-    bg_dir = Path("outputs") / key_name / "reconstruction" / "backgrounds"
+    '''bg_dir = Path("outputs") / key_name / "reconstruction" / "backgrounds"
     if not (bg_dir.exists() and any(bg_dir.iterdir())):
         print(f"[Warning] No background images found at {bg_dir}, skipping background depth.")
-        return
+        return'''
 
     from mapanything.utils.image import preprocess_inputs
     import numpy as np
@@ -616,7 +624,7 @@ def run_mapanything(key_name: str, key_cfgs: dict):
     intrinsics_torch = torch.from_numpy(scene_data["intrinsics"].astype(np.float32))
 
     for i in range(n_frames):
-        bg_path = bg_dir / f"frame_{i:05d}.jpg"
+        '''bg_path = bg_dir / f"frame_{i:05d}.jpg"
         if not bg_path.exists():
             bg_path = bg_dir / f"frame_{i:05d}.png"
             
@@ -624,15 +632,15 @@ def run_mapanything(key_name: str, key_cfgs: dict):
             bg_image = np.array(Image.open(bg_path).convert("RGB"))
         else:
             print(f"[MapAnything] Warning: missing background image {bg_path}")
-            bg_image = np.zeros((orig_H, orig_W, 3), dtype=np.uint8)
-
+            bg_image = np.zeros((orig_H, orig_W, 3), dtype=np.uint8)'''
+        bg_image = images[i]
         pose_torch = torch.from_numpy(scene_data["extrinsics"][i].astype(np.float32))
 
         view = {
             "img": torch.from_numpy(bg_image),
-            "intrinsics": intrinsics_torch,
-            "camera_poses": pose_torch,
-            "is_metric_scale": torch.tensor([True], dtype=torch.bool),
+            #"intrinsics": intrinsics_torch,
+            #"camera_poses": pose_torch,
+            #"is_metric_scale": torch.tensor([True], dtype=torch.bool),
         }
         views_example.append(view)
 
@@ -653,17 +661,23 @@ def run_mapanything(key_name: str, key_cfgs: dict):
             use_multiview_confidence=True,
         )
 
-    # Extract background depths
+    # Extract background depths, camera poses, and intrinsics
     depths_list = []
+    poses_list = []
     for pred in predictions:
         depth = pred["depth_z"].detach().float().cpu().numpy().squeeze(0).squeeze(-1)
         depths_list.append(depth)
+        camera_pose = pred["camera_poses"][0].detach().float().cpu().numpy()  # (4, 4) cam2world
+        poses_list.append(camera_pose)
         
     bg_depths = np.stack(depths_list, axis=0) # [N, h, w]
+    extrinsics = np.stack(poses_list, axis=0) # [N, 4, 4] cam2world
+
+    # Extract intrinsics from MapAnything (use first view as reference)
+    intrinsics = predictions[0]["intrinsics"][0].detach().float().cpu().numpy()  # [3, 3]
     
-    # Resize depths to original image size
-    intrinsics_copy = scene_data["intrinsics"].copy()
-    bg_depths, _ = _resize_depths(bg_depths, intrinsics_copy)
+    # Resize depths to original image size (also rescales intrinsics in-place)
+    bg_depths, intrinsics = _resize_depths(bg_depths, intrinsics)
 
     # ----- Align depths if single_frame mode -----
     '''mask_dict = scene_data.get("mask", {})
@@ -708,8 +722,11 @@ def run_mapanything(key_name: str, key_cfgs: dict):
                     Image.fromarray(d_color).save(debug_dir / f"frame_{frame_id:05d}_{tag}.png")'''
     # ---------------------------------------------
 
-    # Save to scene.pkl under 'bg_depths' (leaving all others unchanged)
-    scene_data["bg_depths"] = bg_depths
+    # Save to scene.pkl
+    #scene_data["bg_depths"] = bg_depths
+    scene_data["depths"] = bg_depths
+    scene_data["extrinsics"] = extrinsics  # [N, 4, 4] cam2world from MapAnything
+    scene_data["intrinsics"] = intrinsics  # [3, 3] from MapAnything (rescaled to original resolution)
     with open(scene_path, "wb") as f:
         pickle.dump(scene_data, f)
 
@@ -729,10 +746,24 @@ def run_mapanything(key_name: str, key_cfgs: dict):
 
 
 
-def main(config_file: str = "config/config.yaml", key_name: str = None):
-    """Main function: load config and run depth prediction."""
-    with open(config_file, "r") as f:
-        cfg = yaml.safe_load(f)
+def main(
+    config_file: str = "config/config.yaml",
+    key_name: str = None,
+    cfg_dict: dict = None,
+):
+    """Load config and run depth prediction.
+
+    Parameters
+    ----------
+    cfg_dict:
+        Optional in-memory config dict (same shape as config.yaml).
+        When provided, *config_file* is ignored.
+    """
+    if cfg_dict is not None:
+        cfg = cfg_dict
+    else:
+        with open(config_file, "r") as f:
+            cfg = yaml.safe_load(f)
 
     if key_name is not None:
         keys = [key_name]
@@ -740,25 +771,55 @@ def main(config_file: str = "config/config.yaml", key_name: str = None):
         keys = [k for k in cfg["keys"]]
 
     for key in keys:
-        key_cfgs = compose_configs(key, cfg)
-        depth_predictor = key_cfgs.get("depth_predictor", "moge")
+        try:
+            key_cfgs = compose_configs(key, cfg)
+            depth_predictor = key_cfgs.get("depth_predictor", "moge")
 
-        if depth_predictor == "mapanything":
-            print(f"[Info] Running map-anything for: {key}")
-            run_mapanything(key, key_cfgs)
-        elif depth_predictor == "megasam":
-            print(f"[Info] Running mega-sam for: {key}")
-            run_megasam(key, key_cfgs)
-        else:  # "moge" or default
-            print(f"[Info] Running moge for: {key}")
-            run_moge(key, key_cfgs)
+            if depth_predictor == "mapanything":
+                print(f"[Info] Running map-anything for: {key}")
+                run_mapanything(key, key_cfgs)
+            elif depth_predictor == "megasam":
+                print(f"[Info] Running mega-sam for: {key}")
+                run_megasam(key, key_cfgs)
+            else:  # "moge" or default
+                print(f"[Info] Running moge for: {key}")
+                run_moge(key, key_cfgs)
 
 
-
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in depth_prediction.py: {e}")
+            import traceback
+            traceback.print_exc()
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--key_name", type=str, default=None, help="If set, run only this key")
+    # Add repo root to path
+    _REPO_ROOT = Path(__file__).resolve().parents[2]
+    import sys as _sys
+    if str(_REPO_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(_REPO_ROOT))
+
+    parser = argparse.ArgumentParser(description="OpenReal2Sim depth prediction.")
+    # ── Config-file-based args (original) ────────────────────────────────────
+    parser.add_argument("--key_name", type=str, default=None, help="Run only this key (config mode)")
     parser.add_argument("--config", type=str, default="config/config.yaml", help="YAML with keys: [lab1, ...]")
+    # ── NPZ-based args (new) ─────────────────────────────────────────────────
+    parser.add_argument("--input-npz", type=str, default=None, metavar="PATH",
+                        help="Path to a single .npz scene file.")
+    parser.add_argument("--input-dir", type=str, default=None, metavar="DIR",
+                        help="Directory containing .npz scene files (multi-scene).")
+    parser.add_argument("--output-dir", type=str, default=None, metavar="DIR",
+                        help="External output root (per-scene symlinks created automatically).")
+    parser.add_argument("--gpu", type=str, default="0", help="GPU index (default: 0)")
     args = parser.parse_args()
 
-    main(args.config, args.key_name)
+    if args.input_npz or args.input_dir:
+        from openreal2sim.utils.npz_io import setup_keys_from_npz_args
+        keys, cfg_dict = setup_keys_from_npz_args(
+            input_npz=args.input_npz,
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
+            gpu=args.gpu,
+            repo_root=_REPO_ROOT,
+        )
+        main(key_name=None, cfg_dict=cfg_dict)
+    else:
+        main(args.config, args.key_name)

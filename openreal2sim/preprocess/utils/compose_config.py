@@ -5,7 +5,7 @@ default_config = {
     "resize": 1,
     "depth_refinement": True,
     "gpu": "0",
-    "depth_predictor": "mapanything",  # "moge", "megasam", or "mapanything"
+    "depth_predictor": "moge",  # "moge", "megasam", or "mapanything"
     "fx": None,
     "fy": None,
     "cx": None,

@@ -161,7 +161,6 @@ def _build_mesh_grid(
     pmap: np.ndarray,
     recon: dict,
     cfg: dict,
-    signed: float,
     direction: np.ndarray,
     recon_dir: Path,
 ) -> trimesh.Trimesh:
@@ -191,11 +190,13 @@ def _build_mesh_grid(
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
     mesh.visual = trimesh.visual.TextureVisuals(uv=uv, image=img)
 
-    # Flip mesh normals for correct texturing when needed
-    if signed > 0:
+    # Ensure mesh normals point upwards (towards objects)
+    upward_dir = -direction
+    current_normal = np.nanmean(mesh.face_normals, axis=0)
+    if np.dot(current_normal, upward_dir) < 0:
         mesh.faces = mesh.faces[:, ::-1]
 
-    #thickness = cfg["bg_mesh_thickness"]
+    #thickness = cfg.get("bg_mesh_thickness", 0.02)
     #mesh = add_thickness_below_mesh_preserve_texture(mesh, thickness, direction)
     mesh.faces = np.vstack((mesh.faces, np.fliplr(mesh.faces)))
 
@@ -541,120 +542,145 @@ def _build_mesh_tsdf(
 def background_mesh_generation(keys, key_scene_dicts, key_cfgs):
     base_dir = Path.cwd()
     for key in keys:
-        print(f"[Info] Processing {key}...\n")
-        scene_dict = key_scene_dicts[key]
-        cfg = key_cfgs[key]
-        recon_dir = base_dir / f"outputs/{key}/reconstruction"
-        recon_dir.mkdir(parents=True, exist_ok=True)
-        recon = scene_dict.get("recon", {})
-        if "bg_pts" not in recon:
-            print(
-                f"[Error] No 'bg_pts' in 'recon' of {key}/scene/scene.pkl, "
-                "please run background_point_inpainting.py first!"
+        try:
+            print(f"[Info] Processing {key}...\n")
+            scene_dict = key_scene_dicts[key]
+            cfg = key_cfgs[key]
+            recon_dir = base_dir / f"outputs/{key}/reconstruction"
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            recon = scene_dict.get("recon", {})
+            if "bg_pts" not in recon:
+                print(
+                    f"[Error] No 'bg_pts' in 'recon' of {key}/scene/scene.pkl, "
+                    "please run background_point_inpainting.py first!"
+                )
+                continue
+
+            pmap = recon["bg_pts"]       # (H,W,6) or (M,6)
+            fg_depth = recon["fg_depth"]
+            K = scene_dict["intrinsics"].astype(np.float32)
+            H, W = fg_depth.shape
+            fx, fy, cx, cy = K[0,0], K[1,1], K[0,2], K[1,2]
+            ii, jj = np.meshgrid(np.arange(W), np.arange(H), indexing="xy")
+            z = fg_depth.reshape(-1)
+            x = (ii.reshape(-1) - cx) * z / fx
+            y = (jj.reshape(-1) - cy) * z / fy
+            ref_pts = np.stack([x, y, z], 1).reshape(H, W, 3)
+
+            # ── Ground plane estimation (for gravity alignment downstream) ──
+            ground_mask = recon["ground_mask"]
+            obj_mask = recon["object_mask"]
+
+            plane_pts_src = ref_pts[ground_mask].reshape(-1, 3)
+            plane_pts_src = plane_pts_src[np.all(np.isfinite(plane_pts_src), axis=1)]
+            pcd_plane = o3d.geometry.PointCloud()
+            pcd_plane.points = o3d.utility.Vector3dVector(plane_pts_src)
+            plane_model, _ = pcd_plane.segment_plane(
+                distance_threshold=0.01, ransac_n=10, num_iterations=2000
             )
-            continue
+            a, b, c, d = plane_model
+            normal = np.array([a, b, c], np.float64)
+            normal /= np.linalg.norm(normal) + 1e-12
 
-        pmap = recon["bg_pts"]       # (H,W,6) or (M,6)
-        fg_depth = recon["fg_depth"]
-        K = scene_dict["intrinsics"].astype(np.float32)
-        H, W = fg_depth.shape
-        fx, fy, cx, cy = K[0,0], K[1,1], K[0,2], K[1,2]
-        ii, jj = np.meshgrid(np.arange(W), np.arange(H), indexing="xy")
-        z = fg_depth.reshape(-1)
-        x = (ii.reshape(-1) - cx) * z / fx
-        y = (jj.reshape(-1) - cy) * z / fy
-        ref_pts = np.stack([x, y, z], 1).reshape(H, W, 3)
+            # Flip normal so it points toward the camera (visible side of the ground)
+            # The vector p0 points from the camera to the ground. 
+            # For the surface to be visible, its normal must point *against* the viewing ray.
+            p0 = plane_pts_src.mean(axis=0)
+            if np.dot(p0, normal) > 0:
+                print(f"[Info] Flipping normal direction for {key} because it points away from the camera")
+                normal = -normal
 
-        # ── Ground plane estimation (for gravity alignment downstream) ──
-        ground_mask = recon["ground_mask"]
-        obj_mask = recon["object_mask"]
+            # Select 4 random points on the ground for real-world alignment
+            v_idx, u_idx = np.where(ground_mask)
+            alignment_points = []
+            if len(v_idx) >= 4:
+                rand_indices = np.random.choice(len(v_idx), 4, replace=False)
+                for idx in rand_indices:
+                    u, v = int(u_idx[idx]), int(v_idx[idx])
+                    xyz = ref_pts[v, u].tolist()
+                    alignment_points.append({
+                        "pixel": [u, v],  # [x, y] in image
+                        "point": xyz      # [x, y, z] in camera space
+                    })
 
-        plane_pts_src = ref_pts[ground_mask].reshape(-1, 3)
-        plane_pts_src = plane_pts_src[np.all(np.isfinite(plane_pts_src), axis=1)]
-        pcd_plane = o3d.geometry.PointCloud()
-        pcd_plane.points = o3d.utility.Vector3dVector(plane_pts_src)
-        plane_model, _ = pcd_plane.segment_plane(
-            distance_threshold=0.01, ransac_n=10, num_iterations=2000
-        )
-        a, b, c, d = plane_model
-        normal = np.array([a, b, c], np.float64)
-        normal /= np.linalg.norm(normal) + 1e-12
+            # Add fixed extra point (640, 30)
+            u_fixed, v_fixed = 640, 30
+            if 0 <= v_fixed < ref_pts.shape[0] and 0 <= u_fixed < ref_pts.shape[1]:
+                xyz_fixed = ref_pts[v_fixed, u_fixed].tolist()
+                alignment_points.append({
+                    "pixel": [u_fixed, v_fixed],
+                    "point": xyz_fixed
+                })
 
-        # Flip normal so it points toward objects (above ground)
-        obj_pts = ref_pts[obj_mask].reshape(-1, 3)
-        obj_pts = obj_pts[np.all(np.isfinite(obj_pts), axis=1)]
-        assert len(obj_pts) > 0, f"[Error] No valid object points in {key}!"
-        p0 = plane_pts_src.mean(axis=0)
-        signed = np.median((obj_pts - p0) @ normal)
-        # np.mean((obj_pts - p0) @ normal) is always positive
-        if signed < 0:
-            print(f"[Info] Flipping normal direction for {key} because the median signed distance is negative")
-            normal = -normal
+            save_plane_normal_path = recon_dir / "ground_normal.ply"
+            visualize_plane_normal(plane_pts_src, normal, save_plane_normal_path,
+                                num_arrow_pts=200, normal_length=0.5)
 
-        save_plane_normal_path = recon_dir / "ground_normal.ply"
-        visualize_plane_normal(plane_pts_src, normal, save_plane_normal_path,
-                            num_arrow_pts=200, normal_length=0.5)
-
-        # background mesh thicken direction is opposite to ground normal (downward)
-        direction = -normal
-        print(f"[Info] plane normal = {normal}, thicken dir = {direction}")
+            # background mesh thicken direction is opposite to ground normal (downward)
+            direction = -normal
+            print(f"[Info] plane normal = {normal}, thicken dir = {direction}")
 
 
-        # ── Dispatch meshing based on bg_mesh_method config (or shape fallback) ──
-        method = cfg.get("bg_mesh_method", "").lower()  # "grid" | "poisson" | "delaunay" | ""
+            # ── Dispatch meshing based on bg_mesh_method config (or shape fallback) ──
+            method = cfg.get("bg_mesh_method", "").lower()  # "grid" | "poisson" | "delaunay" | ""
 
-        if pmap.ndim == 3:
-            # Structured grid always uses grid mode regardless of config
-            if method and method != "grid":
-                print(f"[Warning] [{key}] bg_mesh_method='{method}' ignored for "
-                      "structured (H,W,6) bg_pts — forcing **grid** meshing")
-            print(f"[Info] [{key}] bg_pts is (H,W,6) → using **grid** meshing")
-            mesh = _build_mesh_grid(
-                pmap, recon, cfg, signed, direction, recon_dir,
-            )
-        elif pmap.ndim == 2:
-            if method == "delaunay":
-                print(f"[Info] [{key}] bg_pts is (M,6) → using **delaunay** meshing")
-                mesh = _build_mesh_delaunay(pmap, cfg, key)
-            elif method == "tsdf":
-                print(f"[Info] [{key}] bg_pts is (M,6) → using **tsdf** meshing")
-                mesh = _build_mesh_tsdf(pmap, cfg, key)
-            elif method == "poisson" or method == "":
-                # Default for unstructured clouds
-                print(f"[Info] [{key}] bg_pts is (M,6) → using **poisson** meshing")
-                mesh = _build_mesh_poisson(pmap, cfg, key)
+            if pmap.ndim == 3:
+                # Structured grid always uses grid mode regardless of config
+                if method and method != "grid":
+                    print(f"[Warning] [{key}] bg_mesh_method='{method}' ignored for "
+                          "structured (H,W,6) bg_pts — forcing **grid** meshing")
+                print(f"[Info] [{key}] bg_pts is (H,W,6) → using **grid** meshing")
+                mesh = _build_mesh_grid(
+                    pmap, recon, cfg, direction, recon_dir,
+                )
+            elif pmap.ndim == 2:
+                if method == "delaunay":
+                    print(f"[Info] [{key}] bg_pts is (M,6) → using **delaunay** meshing")
+                    mesh = _build_mesh_delaunay(pmap, cfg, key)
+                elif method == "tsdf":
+                    print(f"[Info] [{key}] bg_pts is (M,6) → using **tsdf** meshing")
+                    mesh = _build_mesh_tsdf(pmap, cfg, key)
+                elif method == "poisson" or method == "":
+                    # Default for unstructured clouds
+                    print(f"[Info] [{key}] bg_pts is (M,6) → using **poisson** meshing")
+                    mesh = _build_mesh_poisson(pmap, cfg, key)
+                else:
+                    raise ValueError(
+                        f"[Error] [{key}] Unknown bg_mesh_method='{method}'. "
+                        "Choose 'grid', 'poisson', 'delaunay', or 'tsdf'."
+                    )
             else:
                 raise ValueError(
-                    f"[Error] [{key}] Unknown bg_mesh_method='{method}'. "
-                    "Choose 'grid', 'poisson', 'delaunay', or 'tsdf'."
+                    f"[Error] [{key}] bg_pts has unexpected ndim={pmap.ndim}, "
+                    "expected 2 (unstructured) or 3 (grid)."
                 )
-        else:
-            raise ValueError(
-                f"[Error] [{key}] bg_pts has unexpected ndim={pmap.ndim}, "
-                "expected 2 (unstructured) or 3 (grid)."
+
+            mesh_path = recon_dir / "background_textured_mesh.glb"
+            mesh.export(mesh_path)
+            print(
+                f"[Info] [{key}] background mesh saved: {mesh_path}  "
+                f"({len(mesh.vertices)} verts, {len(mesh.faces)} faces)"
             )
 
-        mesh_path = recon_dir / "background_textured_mesh.glb"
-        mesh.export(mesh_path)
-        print(
-            f"[Info] [{key}] background mesh saved: {mesh_path}  "
-            f"({len(mesh.vertices)} verts, {len(mesh.faces)} faces)"
-        )
+            # update scene_dict
+            scene_dict["info"] = scene_dict.get("info", {})
+            scene_dict["info"]["background"] = {"original": str(mesh_path)}
+            scene_dict["info"]["groundplane_in_cam"] = {
+                "point": p0.tolist(),
+                "normal": normal.tolist(),
+                "alignment_points": alignment_points,
+            }
+            scene_dict["recon"]["normal"] = normal.astype(np.float32)
+            key_scene_dicts[key] = scene_dict
+            with open(base_dir / f"outputs/{key}/scene/scene.pkl", "wb") as f:
+                pickle.dump(scene_dict, f)
 
-        # update scene_dict
-        scene_dict["info"] = scene_dict.get("info", {})
-        scene_dict["info"]["background"] = {"original": str(mesh_path)}
-        scene_dict["info"]["groundplane_in_cam"] = {
-            "point": p0.tolist(),
-            "normal": normal.tolist(),
-        }
-        scene_dict["recon"]["normal"] = normal.astype(np.float32)
-        key_scene_dicts[key] = scene_dict
-        with open(base_dir / f"outputs/{key}/scene/scene.pkl", "wb") as f:
-            pickle.dump(scene_dict, f)
+            print(f"[Info] [{key}] scene_dict updated.")
 
-        print(f"[Info] [{key}] scene_dict updated.")
-
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in background_mesh_generation.py: {e}")
+            import traceback
+            traceback.print_exc()
     return key_scene_dicts
 
 
@@ -669,9 +695,14 @@ if __name__ == "__main__":
     key_cfgs = {key: compose_configs(key, cfg) for key in keys}
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f"outputs/{key}/scene/scene.pkl"
-        with open(scene_pkl, "rb") as f:
-            scene_dict = pickle.load(f)
-        key_scene_dicts[key] = scene_dict
+        try:
+            scene_pkl = base_dir / f"outputs/{key}/scene/scene.pkl"
+            with open(scene_pkl, "rb") as f:
+                scene_dict = pickle.load(f)
+            key_scene_dicts[key] = scene_dict
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in background_mesh_generation.py: {e}")
+            import traceback
+            traceback.print_exc()
     background_mesh_generation(keys, key_scene_dicts, key_cfgs)

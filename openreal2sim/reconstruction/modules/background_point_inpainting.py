@@ -26,6 +26,7 @@ import tqdm
 import yaml
 
 from moge.model.v2 import MoGeModel
+from openreal2sim.preprocess.depth_prediction import homography_depth_align
 
 
 base_dir = Path.cwd()
@@ -139,9 +140,9 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         all_pts = []
         all_colors = []
 
-        #for i in range(0, min(48, len(scene_dict["depths"])), 20):
-        #for i in range(1):
-        for i in [1, 6, 16, 22, 27, 32]:
+
+        frames_to_use = [0]
+        for i in frames_to_use:
             depth_bg = scene_dict["bg_depths"][i]   # depth from bg-inpainted image
             img_i = scene_dict["recon"]["backgrounds"][i]
             obj_mask_i = get_object_mask_for_frame(i)
@@ -223,9 +224,11 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         bg_pts = np.asarray(pcd.points, dtype=np.float32)
         bg_colors = np.asarray(pcd.colors, dtype=np.float32)
         bg_color_pts = np.concatenate([bg_pts, bg_colors], axis=-1)  # (M, 6)
-        '''bg_pts = depth_to_points(depth_bg, K)
-        bg_colors = bg_img.reshape(-1,3) / 255.
-        bg_color_pts = np.concatenate([bg_pts.reshape(H,W,3), bg_colors.reshape(H,W,3)], -1)'''
+
+        if len(frames_to_use) == 1:
+            bg_color_pts = depth_to_points(depth_bg, K)
+            bg_colors = bg_img.reshape(-1,3) / 255.
+            bg_color_pts = np.concatenate([bg_color_pts.reshape(H,W,3), bg_colors.reshape(H,W,3)], -1)
 
         # Foreground point cloud (reference frame only, unchanged)
         # fg_pts = depth_to_points(depth0, K)
@@ -235,11 +238,27 @@ def background_point_inpainting(keys, key_scene_dicts, key_cfgs):
         # ── Extended: Multi-frame foreground point cloud ──
         all_fg_pts = []
         all_fg_colors = []
-        for i in [1, 6, 16, 22, 27, 32]:
+        
+        def get_ground_mask_for_frame(frame_idx):
+            frame_objs = mask_dict.get(frame_idx, {})
+            accum = np.zeros((H, W), dtype=bool)
+            for oid, obj in frame_objs.items():
+                name = obj["name"].lower()
+                if "ground" in name:
+                    accum |= obj["mask"]
+            if not np.any(accum):
+                return ground_mask
+            return dilate_mask(accum, pixels=key_cfg.get("ground_dilate_pixels", 0), shape="ellipse")
+
+        for i in frames_to_use:
             depth_i = scene_dict["depths"][i]
+            bg_depth_i = scene_dict["bg_depths"][i]
             img_i = scene_dict["images"][i]
             
-            pts_cam_i = depth_to_points(depth_i, K)
+            ground_mask_i = get_ground_mask_for_frame(i)
+            depth_i_aligned = homography_depth_align(depth_i, bg_depth_i, ground_mask_i)
+            
+            pts_cam_i = depth_to_points(depth_i_aligned, K)
             colors_i = img_i.reshape(-1, 3) / 255.0
 
             T_cam_i = extrinsics[i]
@@ -292,8 +311,13 @@ if __name__ == "__main__":
     key_cfgs = {key: compose_configs(key, cfg) for key in keys}
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
-        with open(scene_pkl, 'rb') as f:
-            scene_dict = pickle.load(f)
-        key_scene_dicts[key] = scene_dict
+        try:
+            scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
+            with open(scene_pkl, 'rb') as f:
+                scene_dict = pickle.load(f)
+            key_scene_dicts[key] = scene_dict
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in background_point_inpainting.py: {e}")
+            import traceback
+            traceback.print_exc()
     background_point_inpainting(keys, key_scene_dicts, key_cfgs)

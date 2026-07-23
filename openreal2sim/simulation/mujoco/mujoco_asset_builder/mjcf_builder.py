@@ -58,20 +58,22 @@ class MJCFBuilder:
         asset_elem = etree.SubElement(root, "asset")
 
         for material in mtls:
+            unique_mat_name = f"{self.filename.stem}_{material.name}"
             if material.map_Kd is not None:
                 texture = Path(material.map_Kd)
+                unique_tex_name = f"{self.filename.stem}_{texture.stem}"
                 etree.SubElement(
                     asset_elem,
                     "texture",
                     type="2d",
-                    name=texture.stem,
+                    name=unique_tex_name,
                     file=texture.name,
                 )
                 etree.SubElement(
                     asset_elem,
                     "material",
-                    name=material.name,
-                    texture=texture.stem,
+                    name=unique_mat_name,
+                    texture=unique_tex_name,
                     specular=material.mjcf_specular(),
                     shininess=material.mjcf_shininess(),
                 )
@@ -79,7 +81,7 @@ class MJCFBuilder:
                 etree.SubElement(
                     asset_elem,
                     "material",
-                    name=material.name,
+                    name=unique_mat_name,
                     specular=material.mjcf_specular(),
                     shininess=material.mjcf_shininess(),
                     rgba=material.mjcf_rgba(),
@@ -98,7 +100,7 @@ class MJCFBuilder:
             etree.SubElement(asset_elem, "mesh", file=meshname.as_posix())
             geom_attrs = {"class": "visual", "mesh": meshname.stem}
             if process_mtl:
-                geom_attrs["material"] = materials[0].name
+                geom_attrs["material"] = f"{filename.stem}_{materials[0].name}"
             etree.SubElement(obj_body, "geom", **geom_attrs)
         else:
             for i, (name, geom) in enumerate(mesh.geometry.items()):
@@ -106,7 +108,7 @@ class MJCFBuilder:
                 etree.SubElement(asset_elem, "mesh", file=meshname.as_posix())
                 geom_attrs = {"class": "visual", "mesh": meshname.stem}
                 if process_mtl:
-                    geom_attrs["material"] = name
+                    geom_attrs["material"] = f"{filename.stem}_{name}"
                 etree.SubElement(obj_body, "geom", **geom_attrs)
 
     def add_collision_geometries(self, obj_body: etree.Element, asset_elem: etree.Element):

@@ -318,15 +318,20 @@ def main(
         keys = [key_name]
 
     for key in keys:
-        key_config = compose_configs(key, config)
-        # Command-line overrides take precedence over config values
-        if prompt_override is not None:
-            key_config["segmentation_prompt"] = prompt_override
-        if points_override is not None:
-            key_config["segmentation_points"] = points_override
-        run_sam3_segmentation(key, key_config)
+        try:
+            key_config = compose_configs(key, config)
+            # Command-line overrides take precedence over config values
+            if prompt_override is not None:
+                key_config["segmentation_prompt"] = prompt_override
+            if points_override is not None:
+                key_config["segmentation_points"] = points_override
+            run_sam3_segmentation(key, key_config)
 
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in sam3_segmentation.py: {e}")
+            import traceback
+            traceback.print_exc()
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="config/config.yaml")

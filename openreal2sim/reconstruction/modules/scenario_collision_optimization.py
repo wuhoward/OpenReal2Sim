@@ -160,72 +160,82 @@ def refine_by_plane_clearance(mesh_path, plane_point, plane_normal, clearance=0.
 def scenario_collision_optimization(keys, key_scene_dicts, key_cfgs):
     base_dir = Path.cwd()
     for key in keys:
-        scene_dict = key_scene_dicts[key]
-        key_cfg = key_cfgs[key]
-        mode = key_cfg["collision_optimization_mode"]
-        clearance = key_cfg["collision_clearance"]
-        sdf_res = key_cfg["collision_sdf_resolution"]  # default 192
+        try:
+            scene_dict = key_scene_dicts[key]
+            key_cfg = key_cfgs[key]
+            mode = key_cfg["collision_optimization_mode"]
+            clearance = key_cfg["collision_clearance"]
+            sdf_res = key_cfg["collision_sdf_resolution"]  # default 192
 
-        print(f"[Info] Processing {key} with mode={mode}, clearance={clearance}...\n")
+            print(f"[Info] Processing {key} with mode={mode}, clearance={clearance}...\n")
         
-        if mode == "sdf":
-            print(f"[Info]: [{key}] Building Kaolin SDF...")
-            background_mesh_path = scene_dict["info"]["background"]['registered']
-            sdf_t, org_t, vox_t = build_sdf_kaolin(background_mesh_path, res=sdf_res)
-            sdf_t, org_t, vox_t = sdf_t.cuda(), org_t.cuda(), vox_t.cuda()
-        elif mode == "plane":
-            plane_sim = scene_dict["info"]["groundplane_in_sim"]
-            p0 = plane_sim["point"]
-            n  = plane_sim["normal"]
-        else:
-            raise ValueError(f"Unknown mode: {mode}")
-
-        info = scene_dict.get("info", {})
-        objects = info.get("objects", {})
-        if not objects:
-            print(f"[Warning] No objects found in scene_dict['info'] for key: {key}. Skipping collision optimization.")
-            continue
-
-        # per-object refine
-        for oid, obj in objects.items():
-            name = obj["name"]
-            print(f"[Info] [{key}] Refining {oid}_{name}...")
-            in_path = obj["fdpose"]
-
             if mode == "sdf":
-                refined = optimise_sdf_z(in_path, (sdf_t, org_t, vox_t), clearance=clearance)
+                print(f"[Info]: [{key}] Building Kaolin SDF...")
+                background_mesh_path = scene_dict["info"]["background"]['registered']
+                sdf_t, org_t, vox_t = build_sdf_kaolin(background_mesh_path, res=sdf_res)
+                sdf_t, org_t, vox_t = sdf_t.cuda(), org_t.cuda(), vox_t.cuda()
             elif mode == "plane":
-                refined = refine_by_plane_clearance(in_path, p0, n, clearance=clearance)
+                plane_sim = scene_dict["info"]["groundplane_in_sim"]
+                p0 = plane_sim["point"]
+                n  = plane_sim["normal"]
             else:
                 raise ValueError(f"Unknown mode: {mode}")
 
-            out_path = Path(in_path).parent / f"{oid}_{name}_optimized.glb"
-            refined.export(str(out_path))
-            obj["optimized"] = str(out_path)
+            info = scene_dict.get("info", {})
+            objects = info.get("objects", {})
+            if not objects:
+                print(f"[Warning] No objects found in scene_dict['info'] for key: {key}. Skipping collision optimization.")
+                continue
 
-            # update AABB stats
-            bounds = trimesh_single(str(out_path)).bounds
-            obj["object_min"]    = bounds[0].tolist()
-            obj["object_max"]    = bounds[1].tolist()
-            obj["object_center"] = (0.5 * (bounds[0] + bounds[1])).tolist()
-            print(f"[Info] [{key}] collision optimized object is saved to {out_path}")
+            # per-object refine
+            for oid, obj in objects.items():
+                name = obj["name"]
+                if "ground" in name.lower():
+                    print(f"[Info] [{key}] Skipping {oid}_{name} from collision optimization as it is the ground.")
+                    obj["optimized"] = obj.get("fdpose", obj.get("registered", ""))
+                    continue
 
-            # update scene_dict
-            scene_dict["info"]["objects"][oid] = obj
+                print(f"[Info] [{key}] Refining {oid}_{name}...")
+                in_path = obj["fdpose"]
 
-        # merge & save
-        scene = trimesh.Scene()
-        scene.add_geometry(trimesh_single(scene_dict["info"]["background"]["registered"]), 'background')
-        for oid, obj in scene_dict["info"]["objects"].items():
-            name = obj["name"]
-            scene.add_geometry(trimesh_single(obj["optimized"]), f"obj{oid}_{name}")
-        merged = base_dir / Path(f"outputs/{key}/reconstruction/scenario") / "scene_optimized.glb"
-        scene.export(str(merged))
-        scene_dict["info"]["scene_mesh"]["optimized"] = str(merged)
-        key_scene_dicts[key] = scene_dict
-        with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
-            pickle.dump(scene_dict, f)
+                if mode == "sdf":
+                    refined = optimise_sdf_z(in_path, (sdf_t, org_t, vox_t), clearance=clearance)
+                elif mode == "plane":
+                    refined = refine_by_plane_clearance(in_path, p0, n, clearance=clearance)
+                else:
+                    raise ValueError(f"Unknown mode: {mode}")
+
+                out_path = Path(in_path).parent / f"{oid}_{name}_optimized.glb"
+                refined.export(str(out_path))
+                obj["optimized"] = str(out_path)
+
+                # update AABB stats
+                bounds = trimesh_single(str(out_path)).bounds
+                obj["object_min"]    = bounds[0].tolist()
+                obj["object_max"]    = bounds[1].tolist()
+                obj["object_center"] = (0.5 * (bounds[0] + bounds[1])).tolist()
+                print(f"[Info] [{key}] collision optimized object is saved to {out_path}")
+
+                # update scene_dict
+                scene_dict["info"]["objects"][oid] = obj
+
+            # merge & save
+            scene = trimesh.Scene()
+            scene.add_geometry(trimesh_single(scene_dict["info"]["background"]["registered"]), 'background')
+            for oid, obj in scene_dict["info"]["objects"].items():
+                name = obj["name"]
+                scene.add_geometry(trimesh_single(obj["optimized"]), f"obj{oid}_{name}")
+            merged = base_dir / Path(f"outputs/{key}/reconstruction/scenario") / "scene_optimized.glb"
+            scene.export(str(merged))
+            scene_dict["info"]["scene_mesh"]["optimized"] = str(merged)
+            key_scene_dicts[key] = scene_dict
+            with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
+                pickle.dump(scene_dict, f)
     
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_collision_optimization.py: {e}")
+            import traceback
+            traceback.print_exc()
     return key_scene_dicts
 
 # ──────────────── main ──────────────── #
@@ -238,8 +248,13 @@ if __name__ == '__main__':
     key_cfgs = {key: compose_configs(key, cfg) for key in keys}
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
-        with open(scene_pkl, 'rb') as f:
-            scene_dict = pickle.load(f)
-        key_scene_dicts[key] = scene_dict
+        try:
+            scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
+            with open(scene_pkl, 'rb') as f:
+                scene_dict = pickle.load(f)
+            key_scene_dicts[key] = scene_dict
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_collision_optimization.py: {e}")
+            import traceback
+            traceback.print_exc()
     scenario_collision_optimization(keys, key_scene_dicts, key_cfgs)

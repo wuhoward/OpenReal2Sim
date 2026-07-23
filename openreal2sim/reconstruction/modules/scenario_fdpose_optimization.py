@@ -143,10 +143,21 @@ def convert_glb_to_obj_temp(glb_path: str) -> Tuple[str, Optional[str]]:
                     arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
                 tex_img = Image.fromarray(arr)
     if tex_img is None:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise RuntimeError(f"[convert_glb_to_obj_temp] GLB lack texture: {glb_path}")
+        logging.warning(f"[convert_glb_to_obj_temp] GLB lack texture: {glb_path}. Creating dummy texture.")
+        tex_img = Image.new('RGB', (16, 16), color=(200, 200, 200))
+        if hasattr(m.visual, 'vertex_colors') and len(m.visual.vertex_colors) > 0:
+            avg_color = m.visual.vertex_colors.mean(axis=0)[:3].astype(np.uint8)
+            tex_img = Image.new('RGB', (16, 16), color=tuple(avg_color))
+        
+        uvs = getattr(m.visual, 'uv', None)
+        if uvs is None or len(uvs) != len(m.vertices):
+            uvs = np.zeros((len(m.vertices), 2), dtype=np.float32)
+            
+        m.visual = trimesh.visual.TextureVisuals(uv=uvs, material=SimpleMaterial(image=tex_img))
+    else:
+        m.visual.material = SimpleMaterial(image=tex_img)
+
     tex_img.save(str(tex_path))
-    m.visual.material = SimpleMaterial(image=str(tex_path))
     m.export(str(obj_path))
     logging.info(f"[convert_glb_to_obj_temp] export to OBJ: {obj_path}")
     return str(obj_path), tmpdir
@@ -258,195 +269,210 @@ def scenario_fdpose_optimization(keys, key_scene_dicts, key_cfgs):
 
 
     for key in keys:
-        scene_dict = key_scene_dicts[key]
-        key_cfg = key_cfgs[key]
-        pose_tracking_mode = key_cfg["fdpose_tracking_mode"]
-        est_refine_iter = key_cfg["fdpose_est_refine_iter"]
-        track_refine_iter = key_cfg["fdpose_track_refine_iter"]
-        objects = scene_dict["info"]["objects"]
-        debug_dir = base_dir / Path(f"outputs/{key}/reconstruction/debug")
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        placed_meshes: List[Tuple[str, trimesh.Trimesh]] = []
+        try:
+            scene_dict = key_scene_dicts[key]
+            key_cfg = key_cfgs[key]
+            pose_tracking_mode = key_cfg["fdpose_tracking_mode"]
+            est_refine_iter = key_cfg["fdpose_est_refine_iter"]
+            track_refine_iter = key_cfg["fdpose_track_refine_iter"]
+            objects = scene_dict["info"]["objects"]
+            debug_dir = base_dir / Path(f"outputs/{key}/reconstruction/debug")
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            placed_meshes: List[Tuple[str, trimesh.Trimesh]] = []
 
-        for obj_id, obj_ent in objects.items():
-            oid   = obj_ent["oid"]
-            oname = obj_ent["name"]
-            mesh_in_path = obj_ent["registered"]
-            mask_array = build_mask_array(oid, scene_dict)
+            for obj_id, obj_ent in objects.items():
+                oid   = obj_ent["oid"]
+                oname = obj_ent["name"]
+            
+                if "ground" in oname.lower():
+                    logging.info(f"[object] oid={oid}, name={oname} - skipped as it is the ground")
+                    # Fill dummy paths if it is skipped
+                    obj_ent["fdpose_trajs"] = ""
+                    obj_ent["simple_trajs"] = ""
+                    obj_ent["hybrid_trajs"] = ""
+                    obj_ent["fdpose"] = obj_ent.get("registered", "")
+                    continue
 
-            logging.info(f"[object] oid={oid}, name={oname}")
-            logging.info(f"  mesh={mesh_in_path}")
-            logging.info(f"  mask(pkl-by-oid)={mask_array.shape}")
+                mesh_in_path = obj_ent["registered"]
+                mask_array = build_mask_array(oid, scene_dict)
 
-            droot = debug_dir / f"{oid}_{oname}_fdpose"
-            if debug_level >= 1:
-                (droot / "track_vis").mkdir(parents=True, exist_ok=True)
-                (droot / "ob_in_cam").mkdir(parents=True, exist_ok=True)
+                logging.info(f"[object] oid={oid}, name={oname}")
+                logging.info(f"  mesh={mesh_in_path}")
+                logging.info(f"  mask(pkl-by-oid)={mask_array.shape}")
 
-            imgs = scene_dict["images"]
-            depths = scene_dict["depths"]
-            Ks = scene_dict["intrinsics"].astype(np.float32)
-            N = imgs.shape[0]
-            Ks = np.repeat(Ks[None, ...], N, axis=0)
-            # imageio.imwrite(droot / "track_vis" / f"{0:06d}_mask.png", mask_array[0]*255)
-            reader = FoundationPoseReader(
-                imgs=imgs, depths=depths, Ks=Ks,
-                mask_array=mask_array,
-                shorter_side=None,
-                zfar=float("inf")
-            )
-
-            mesh_path_tmp, tmpdir = convert_glb_to_obj_temp(mesh_in_path)
-
-            mesh = trimesh.load(mesh_path_tmp)
-            to_origin, extents = trimesh.bounds.oriented_bounds(mesh)
-            bbox = np.stack([-extents/2, extents/2], axis=0).reshape(2,3)
-
-            est = FoundationPose(
-                model_pts=mesh.vertices,
-                model_normals=mesh.vertex_normals if mesh.vertex_normals is not None else None,
-                mesh=mesh,
-                scorer=scorer,
-                refiner=refiner,
-                debug_dir=str(droot),
-                debug=debug_level,
-                glctx=glctx
-            )
-
-            all_poses: List[np.ndarray] = []
-            pose_prev: Optional[np.ndarray] = None
-            for i in range(len(reader)):
-                K_i   = reader.Ks[i].astype(np.float64, copy=False)
-                color = reader.get_color(i)
-                depth = reader.get_depth(i)
-
-                if pose_tracking_mode == "perframe":
-                    ob_mask_i = reader.get_mask(i).astype(bool)
-                    pose = est.register(K=K_i, rgb=color, depth=depth, ob_mask=ob_mask_i,
-                                            iteration=max(1, est_refine_iter))
-                else:
-                    if i == 0:
-                        ob_mask_0 = reader.get_mask(0).astype(bool)
-                        pose = est.register(K=K_i, rgb=color, depth=depth,
-                                            ob_mask=ob_mask_0, iteration=est_refine_iter)
-                    else:
-                        pose = est.track_one(rgb=color, depth=depth, K=K_i,
-                                             iteration=track_refine_iter)
-
-                all_poses.append(pose.reshape(4,4))
-                pose_prev = pose.reshape(4,4)
-
+                droot = debug_dir / f"{oid}_{oname}_fdpose"
                 if debug_level >= 1:
-                    np.savetxt(droot / "ob_in_cam" / f"{i:06d}.txt", pose.reshape(4,4))
+                    (droot / "track_vis").mkdir(parents=True, exist_ok=True)
+                    (droot / "ob_in_cam").mkdir(parents=True, exist_ok=True)
 
-                if debug_level >= 1:
-                    center_pose = pose @ np.linalg.inv(to_origin)
-                    vis = draw_posed_3d_box(K_i, img=color, ob_in_cam=center_pose, bbox=bbox)
-                    vis = draw_xyz_axis(vis, ob_in_cam=center_pose, scale=0.1, K=K_i,
-                                        thickness=3, transparency=0, is_input_rgb=True)
-                    imageio.imwrite(droot / "track_vis" / f"{i:06d}.png", vis)
-                 
-                    if debug_level >= 2:
-                        cv2.imshow('foundationpose', vis[..., ::-1])
-                        cv2.waitKey(1)
-
-            track_vis_dir = droot / "track_vis"
-            genvideo_out = base_dir / f"outputs/{key}/reconstruction/objects/{oid}_{oname}_fdpose.mp4"
-            # export_debug_track_as_video(track_vis_dir=track_vis_dir, output_mp4_path=genvideo_out, fps=20)
-
-            # record the relative object pose trajectory (w.r.t. frame-0)
-            all_poses_np = np.stack(all_poses, axis=0)
-            T_c2w = np.array(scene_dict["info"]["camera"]["camera_opencv_to_world"]).astype(np.float64).reshape(4,4) 
-            T_obj_w_abs = np.einsum('ij,njk->nik', T_c2w, all_poses_np)   # [N,4,4]
-            T0_w_inv    = np.linalg.inv(T_obj_w_abs[0])
-            rel_w       = T_obj_w_abs @ T0_w_inv                           # [N,4,4]
-
-            pose_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_trajs.npy"
-            pose_save_path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(pose_save_path, rel_w.astype(np.float32))
-            scene_dict["info"]["objects"][obj_id]["fdpose_trajs"] = str(pose_save_path)
-            logging.info(f"[object {oid}] relative trajs(rel_world) -> {pose_save_path}")
-
-            # transform the object mesh with the fdpose estimated pose at frame 0
-            T_obj_w_0 = (T_c2w @ all_poses_np[0]).astype(np.float64)
-            m_base = trimesh.load(mesh_in_path, force='mesh')
-            m_fd = m_base.copy(); m_fd.apply_transform(T_obj_w_0)
-            fdpose_path = base_dir / f"outputs/{key}/reconstruction/objects" / f"{oid}_{oname}_fdpose.glb"
-            m_fd.export(str(fdpose_path))
-            scene_dict["info"]["objects"][obj_id]["fdpose"] = str(fdpose_path)
-            logging.info(f"[object {oid}] fdpose -> {fdpose_path}")
-
-            placed_meshes.append((f"{oid}_{oname}", m_fd))
-
-            ####  add simple trajs (from mask+depth only) ####
-            logging.info(f"[object] oid={oid}, name={oname} - simple trajs from mask+depth only")
-            centers_cam: List[Optional[np.ndarray]] = []
-            for i in range(N):
-                m_i = reader.get_mask(i)
-                c_i = masked_center_cam(
-                    depth=reader.get_depth(i),
-                    mask=m_i,
-                    K=reader.get_K(i),
+                imgs = scene_dict["images"]
+                depths = scene_dict["depths"]
+                Ks = scene_dict["intrinsics"].astype(np.float32)
+                N = imgs.shape[0]
+                Ks = np.repeat(Ks[None, ...], N, axis=0)
+                # imageio.imwrite(droot / "track_vis" / f"{0:06d}_mask.png", mask_array[0]*255)
+                reader = FoundationPoseReader(
+                    imgs=imgs, depths=depths, Ks=Ks,
+                    mask_array=mask_array,
+                    shorter_side=480,
+                    zfar=float("inf")
                 )
-                centers_cam.append(c_i)            
 
-            # Fill in gaps using nearest valid values
-            nearest_valid_fill_inplace(centers_cam)
-            # camera->world: p_w(t) = R_cw @ p_c(t) + t_w
-            R_cw = T_c2w[:3, :3]; t_w = T_c2w[:3, 3]
-            pc_stack = np.stack(centers_cam, axis=0).astype(np.float64)  # [N,3]
-            pw_stack = (R_cw @ pc_stack.T).T + t_w[None, :]              # [N,3]
-            p0_w = pw_stack[0].copy()
-            # assemble simple Δ(t): rotation = I, translation = p_w(t) - p_w(0)
-            simple_rel = np.repeat(np.eye(4, dtype=np.float32)[None, ...], N, axis=0)  # [N,4,4]
-            simple_rel[:, :3, 3] = (pw_stack - p0_w[None, :]).astype(np.float32)
+                mesh_path_tmp, tmpdir = convert_glb_to_obj_temp(mesh_in_path)
 
-            simple_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_simple_trajs.npy"
-            np.save(simple_save_path, simple_rel.astype(np.float32))
-            scene_dict["info"]["objects"][obj_id]["simple_trajs"] = str(simple_save_path)
-            logging.info(f"[object {oid}] simple trajs(mask+depth only) -> {simple_save_path}")
+                mesh = trimesh.load(mesh_path_tmp)
+                to_origin, extents = trimesh.bounds.oriented_bounds(mesh)
+                bbox = np.stack([-extents/2, extents/2], axis=0).reshape(2,3)
 
-            ####  add hybrid trajs (using object center + foundation pose object headings) ####
-            logging.info(f"[object] oid={oid}, name={oname} - hybrid trajs (fd-rot + mask/depth-trans)")
-            R_fd = rel_w[:, :3, :3].astype(np.float64)        # [N,3,3]
-            t_hyb = np.stack([pw_stack[i] - (R_fd[i] @ p0_w) for i in range(N)], axis=0).astype(np.float32)  # [N,3]
+                est = FoundationPose(
+                    model_pts=mesh.vertices,
+                    model_normals=mesh.vertex_normals if mesh.vertex_normals is not None else None,
+                    mesh=mesh,
+                    scorer=scorer,
+                    refiner=refiner,
+                    debug_dir=str(droot),
+                    debug=debug_level,
+                    glctx=glctx
+                )
 
-            hybrid_rel = rel_w.copy().astype(np.float32)
-            hybrid_rel[:, :3, 3] = t_hyb
-            hybrid_rel[0] = np.eye(4, dtype=np.float32)        # exact identity at t=0
+                all_poses: List[np.ndarray] = []
+                pose_prev: Optional[np.ndarray] = None
+                for i in range(len(reader)):
+                    K_i   = reader.Ks[i].astype(np.float64, copy=False)
+                    color = reader.get_color(i)
+                    depth = reader.get_depth(i)
 
-            hybrid_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_hybrid_trajs.npy"
-            np.save(hybrid_save_path, hybrid_rel.astype(np.float32))
-            scene_dict["info"]["objects"][obj_id]["hybrid_trajs"] = str(hybrid_save_path)
-            logging.info(f"[object {oid}] hybrid trajs(fd-rot + mask/depth-trans) -> {hybrid_save_path}")
+                    if pose_tracking_mode == "perframe":
+                        ob_mask_i = reader.get_mask(i).astype(bool)
+                        pose = est.register(K=K_i, rgb=color, depth=depth, ob_mask=ob_mask_i,
+                                                iteration=max(1, est_refine_iter))
+                    else:
+                        if i == 0:
+                            ob_mask_0 = reader.get_mask(0).astype(bool)
+                            pose = est.register(K=K_i, rgb=color, depth=depth,
+                                                ob_mask=ob_mask_0, iteration=est_refine_iter)
+                        else:
+                            pose = est.track_one(rgb=color, depth=depth, K=K_i,
+                                                 iteration=track_refine_iter)
+
+                    all_poses.append(pose.reshape(4,4))
+                    pose_prev = pose.reshape(4,4)
+
+                    if debug_level >= 1:
+                        np.savetxt(droot / "ob_in_cam" / f"{i:06d}.txt", pose.reshape(4,4))
+
+                    if debug_level >= 1:
+                        center_pose = pose @ np.linalg.inv(to_origin)
+                        vis = draw_posed_3d_box(K_i, img=color, ob_in_cam=center_pose, bbox=bbox)
+                        vis = draw_xyz_axis(vis, ob_in_cam=center_pose, scale=0.1, K=K_i,
+                                            thickness=3, transparency=0, is_input_rgb=True)
+                        imageio.imwrite(droot / "track_vis" / f"{i:06d}.png", vis)
+                 
+                        if debug_level >= 2:
+                            cv2.imshow('foundationpose', vis[..., ::-1])
+                            cv2.waitKey(1)
+
+                track_vis_dir = droot / "track_vis"
+                genvideo_out = base_dir / f"outputs/{key}/reconstruction/objects/{oid}_{oname}_fdpose.mp4"
+                # export_debug_track_as_video(track_vis_dir=track_vis_dir, output_mp4_path=genvideo_out, fps=20)
+
+                # record the relative object pose trajectory (w.r.t. frame-0)
+                all_poses_np = np.stack(all_poses, axis=0)
+                T_c2w = np.array(scene_dict["info"]["camera"]["camera_opencv_to_world"]).astype(np.float64).reshape(4,4) 
+                T_obj_w_abs = np.einsum('ij,njk->nik', T_c2w, all_poses_np)   # [N,4,4]
+                T0_w_inv    = np.linalg.inv(T_obj_w_abs[0])
+                rel_w       = T_obj_w_abs @ T0_w_inv                           # [N,4,4]
+
+                pose_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_trajs.npy"
+                pose_save_path.parent.mkdir(parents=True, exist_ok=True)
+                np.save(pose_save_path, rel_w.astype(np.float32))
+                scene_dict["info"]["objects"][obj_id]["fdpose_trajs"] = str(pose_save_path)
+                logging.info(f"[object {oid}] relative trajs(rel_world) -> {pose_save_path}")
+
+                # transform the object mesh with the fdpose estimated pose at frame 0
+                T_obj_w_0 = (T_c2w @ all_poses_np[0]).astype(np.float64)
+                m_base = trimesh.load(mesh_in_path, force='mesh')
+                m_fd = m_base.copy(); m_fd.apply_transform(T_obj_w_0)
+                fdpose_path = base_dir / f"outputs/{key}/reconstruction/objects" / f"{oid}_{oname}_fdpose.glb"
+                m_fd.export(str(fdpose_path))
+                scene_dict["info"]["objects"][obj_id]["fdpose"] = str(fdpose_path)
+                logging.info(f"[object {oid}] fdpose -> {fdpose_path}")
+
+                placed_meshes.append((f"{oid}_{oname}", m_fd))
+
+                ####  add simple trajs (from mask+depth only) ####
+                logging.info(f"[object] oid={oid}, name={oname} - simple trajs from mask+depth only")
+                centers_cam: List[Optional[np.ndarray]] = []
+                for i in range(N):
+                    m_i = reader.get_mask(i)
+                    c_i = masked_center_cam(
+                        depth=reader.get_depth(i),
+                        mask=m_i,
+                        K=reader.get_K(i),
+                    )
+                    centers_cam.append(c_i)            
+
+                # Fill in gaps using nearest valid values
+                nearest_valid_fill_inplace(centers_cam)
+                # camera->world: p_w(t) = R_cw @ p_c(t) + t_w
+                R_cw = T_c2w[:3, :3]; t_w = T_c2w[:3, 3]
+                pc_stack = np.stack(centers_cam, axis=0).astype(np.float64)  # [N,3]
+                pw_stack = (R_cw @ pc_stack.T).T + t_w[None, :]              # [N,3]
+                p0_w = pw_stack[0].copy()
+                # assemble simple Δ(t): rotation = I, translation = p_w(t) - p_w(0)
+                simple_rel = np.repeat(np.eye(4, dtype=np.float32)[None, ...], N, axis=0)  # [N,4,4]
+                simple_rel[:, :3, 3] = (pw_stack - p0_w[None, :]).astype(np.float32)
+
+                simple_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_simple_trajs.npy"
+                np.save(simple_save_path, simple_rel.astype(np.float32))
+                scene_dict["info"]["objects"][obj_id]["simple_trajs"] = str(simple_save_path)
+                logging.info(f"[object {oid}] simple trajs(mask+depth only) -> {simple_save_path}")
+
+                ####  add hybrid trajs (using object center + foundation pose object headings) ####
+                logging.info(f"[object] oid={oid}, name={oname} - hybrid trajs (fd-rot + mask/depth-trans)")
+                R_fd = rel_w[:, :3, :3].astype(np.float64)        # [N,3,3]
+                t_hyb = np.stack([pw_stack[i] - (R_fd[i] @ p0_w) for i in range(N)], axis=0).astype(np.float32)  # [N,3]
+
+                hybrid_rel = rel_w.copy().astype(np.float32)
+                hybrid_rel[:, :3, 3] = t_hyb
+                hybrid_rel[0] = np.eye(4, dtype=np.float32)        # exact identity at t=0
+
+                hybrid_save_path = base_dir / f"outputs/{key}/reconstruction/motions" / f"{oid}_{oname}_hybrid_trajs.npy"
+                np.save(hybrid_save_path, hybrid_rel.astype(np.float32))
+                scene_dict["info"]["objects"][obj_id]["hybrid_trajs"] = str(hybrid_save_path)
+                logging.info(f"[object {oid}] hybrid trajs(fd-rot + mask/depth-trans) -> {hybrid_save_path}")
 
 
-            if tmpdir is not None and Path(tmpdir).exists():
-                shutil.rmtree(tmpdir, ignore_errors=True)
+                if tmpdir is not None and Path(tmpdir).exists():
+                    shutil.rmtree(tmpdir, ignore_errors=True)
 
-        # export the entire scene with fdpose object meshes
-        bg_path = Path(scene_dict["info"]["background"]["registered"])
-        bg_mesh = trimesh.load(str(bg_path), force='mesh')
-        sc = trimesh.Scene()
-        sc.add_geometry(bg_mesh, node_name="background")
-        for name, m in placed_meshes:
-            sc.add_geometry(m, node_name=name)
+            # export the entire scene with fdpose object meshes
+            bg_path = Path(scene_dict["info"]["background"]["registered"])
+            bg_mesh = trimesh.load(str(bg_path), force='mesh')
+            sc = trimesh.Scene()
+            sc.add_geometry(bg_mesh, node_name="background")
+            for name, m in placed_meshes:
+                sc.add_geometry(m, node_name=name)
 
-        scene_fdpose_path = base_dir / f"outputs/{key}/reconstruction/scenario/scene_fdpose.glb"
-        scene_fdpose_path.parent.mkdir(parents=True, exist_ok=True)
-        sc.export(str(scene_fdpose_path), file_type="glb")
-        logging.info(f"[scene] scene_fdpose -> {scene_fdpose_path}")
-        scene_dict["info"]["scene_mesh"]["fdpose"] = str(scene_fdpose_path)
+            scene_fdpose_path = base_dir / f"outputs/{key}/reconstruction/scenario/scene_fdpose.glb"
+            scene_fdpose_path.parent.mkdir(parents=True, exist_ok=True)
+            sc.export(str(scene_fdpose_path), file_type="glb")
+            logging.info(f"[scene] scene_fdpose -> {scene_fdpose_path}")
+            scene_dict["info"]["scene_mesh"]["fdpose"] = str(scene_fdpose_path)
 
-        if debug_level >= 1:
-            shutil.rmtree(Path(debug_dir), ignore_errors=True)
-            logging.info(f"Clear up the debug directory: {debug_dir}")
+            if debug_level >= 1:
+                shutil.rmtree(Path(debug_dir), ignore_errors=True)
+                logging.info(f"Clear up the debug directory: {debug_dir}")
         
-        # udpate scene_dict
-        key_scene_dicts[key] = scene_dict
-        with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
-            pickle.dump(scene_dict, f)
+            # udpate scene_dict
+            key_scene_dicts[key] = scene_dict
+            with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
+                pickle.dump(scene_dict, f)
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_fdpose_optimization.py: {e}")
+            import traceback
+            traceback.print_exc()
     return key_scene_dicts
 
 if __name__ == "__main__":
@@ -461,8 +487,13 @@ if __name__ == "__main__":
     key_cfgs = {key: compose_configs(key, cfg) for key in keys}
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
-        with open(scene_pkl, 'rb') as f:
-            scene_dict = pickle.load(f)
-        key_scene_dicts[key] = scene_dict
+        try:
+            scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
+            with open(scene_pkl, 'rb') as f:
+                scene_dict = pickle.load(f)
+            key_scene_dicts[key] = scene_dict
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_fdpose_optimization.py: {e}")
+            import traceback
+            traceback.print_exc()
     scenario_fdpose_optimization(keys, key_scene_dicts, key_cfgs)

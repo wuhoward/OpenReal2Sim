@@ -336,7 +336,7 @@ class SceneFusion:
             obj_name = obj_cfg["name"]
             meta = metadata[oid]
             body_name = f"{oid}_{obj_name}_optimized"
-            material_name = f"{obj_name}_material_0"
+            material_name = f"{oid}_{obj_name}_material_0"
 
             ET.SubElement(
                 asset_elem,
@@ -462,7 +462,7 @@ class SceneFusion:
                 diag_inertia_str = f"{inertia:.6f} {inertia:.6f} {inertia:.6f}"
 
             body_name = f"{oid}_{obj_name}_optimized"
-            material_name = f"{obj_name}_material_0"
+            material_name = f"{oid}_{obj_name}_material_0"
             obj_center = obj_cfg["object_center"]
 
             # Allow per-object body pos override from physical properties JSON

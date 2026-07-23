@@ -465,31 +465,39 @@ def register_scene_meshes(key, fg_meshes, obj_infos, scene_dict):
 def scenario_construction(keys, key_scene_dicts, key_cfgs):
     base_dir = Path.cwd()
     for key in keys:
-        print(f"[Info] Scenario construction for key: {key}")
-        scene_dict = key_scene_dicts[key]
-        cfg = key_cfgs[key]
-        object_metas = scene_dict.get("objects", {})
-        if not object_metas:
-            print(f"[Warning] No objects found in scene_dict for key: {key}. Skipping.")
-            continue
-        fg_meshes, obj_infos = [], []
-        for obj in object_metas.values():
-            print(f"[Info] Adding object {obj['name']} (oid={obj['oid']}) to scene [key={key}]")
-            fg_mesh, obj_info = register_object_mesh(
-                key            = key,
-                scene_dict      = scene_dict,
-                obj_info       = obj,
-                key_cfg        = cfg,
-                fast_alignment = cfg["fast_scene_construction"],
-            )
-            fg_meshes.append(fg_mesh)
-            obj_infos.append(obj_info)
-        print(f"[Info] align the scene meshes [key={key}] with gravity ===")
-        scene_dict = register_scene_meshes(key, fg_meshes, obj_infos, scene_dict)
-        key_scene_dicts[key] = scene_dict
-        with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
-            pickle.dump(scene_dict, f)
+        try:
+            print(f"[Info] Scenario construction for key: {key}")
+            scene_dict = key_scene_dicts[key]
+            cfg = key_cfgs[key]
+            object_metas = scene_dict.get("objects", {})
+            if not object_metas:
+                print(f"[Warning] No objects found in scene_dict for key: {key}. Skipping.")
+                continue
+            fg_meshes, obj_infos = [], []
+            for obj in object_metas.values():
+                if "ground" in obj['name'].lower():
+                    print(f"[Info] Skipping object {obj['name']} (oid={obj['oid']}) from scene construction as it is the ground.")
+                    continue
+                print(f"[Info] Adding object {obj['name']} (oid={obj['oid']}) to scene [key={key}]")
+                fg_mesh, obj_info = register_object_mesh(
+                    key            = key,
+                    scene_dict      = scene_dict,
+                    obj_info       = obj,
+                    key_cfg        = cfg,
+                    fast_alignment = cfg["fast_scene_construction"],
+                )
+                fg_meshes.append(fg_mesh)
+                obj_infos.append(obj_info)
+            print(f"[Info] align the scene meshes [key={key}] with gravity ===")
+            scene_dict = register_scene_meshes(key, fg_meshes, obj_infos, scene_dict)
+            key_scene_dicts[key] = scene_dict
+            with open(base_dir / f'outputs/{key}/scene/scene.pkl', 'wb') as f:
+                pickle.dump(scene_dict, f)
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_construction.py: {e}")
+            import traceback
+            traceback.print_exc()
     return key_scene_dicts
 
 if __name__ == "__main__":
@@ -501,9 +509,14 @@ if __name__ == "__main__":
     key_cfgs = {key: compose_configs(key, cfg) for key in keys}
     key_scene_dicts = {}
     for key in keys:
-        scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
-        with open(scene_pkl, 'rb') as f:
-            scene_dict = pickle.load(f)
-        key_scene_dicts[key] = scene_dict
+        try:
+            scene_pkl = base_dir / f'outputs/{key}/scene/scene.pkl'
+            with open(scene_pkl, 'rb') as f:
+                scene_dict = pickle.load(f)
+            key_scene_dicts[key] = scene_dict
 
+        except Exception as e:
+            print(f"[Error] Failed to process {key} in scenario_construction.py: {e}")
+            import traceback
+            traceback.print_exc()
     scenario_construction(keys, key_scene_dicts, key_cfgs)
